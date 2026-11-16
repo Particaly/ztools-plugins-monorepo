@@ -210,7 +210,7 @@ const transformStyle = computed(() => ({
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
-  font-size: 12px;
+  font-size: var(--sm-font-xs);
   font-variant-numeric: tabular-nums;
   color: rgba(255, 255, 255, 0.75);
   background: rgba(15, 19, 28, 0.5);
@@ -227,7 +227,7 @@ const transformStyle = computed(() => ({
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.12);
   color: rgba(255, 255, 255, 0.8);
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   font-variant-numeric: tabular-nums;
   line-height: 1;
   padding: 5px 9px;
@@ -244,7 +244,7 @@ const transformStyle = computed(() => ({
   bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   color: rgba(255, 255, 255, 0.6);
   pointer-events: none;
 }

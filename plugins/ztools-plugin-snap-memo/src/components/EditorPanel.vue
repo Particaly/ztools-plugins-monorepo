@@ -337,13 +337,19 @@ watch(
       </button>
 
       <span class="spacer" />
-      <button class="sm-icon-btn" :title="t('editor.insertImage')" @click="pickImage">
+      <button class="sm-icon-btn" :title="t('editor.insertImage')" :aria-label="t('editor.insertImage')" @click="pickImage">
         <Icon name="image" />
       </button>
-      <button class="sm-icon-btn" :title="t('settings')" :class="{ active: showMono }" @click="showMono = !showMono">
+      <button
+        class="sm-icon-btn"
+        :class="{ active: showMono }"
+        :title="t('editor.monoMode')"
+        :aria-label="t('editor.monoMode')"
+        @click="showMono = !showMono"
+      >
         <Icon name="code" />
       </button>
-      <button class="sm-icon-btn" :title="t('editor.cancel')" @click="store.actions.closeEditor()">
+      <button class="sm-icon-btn" :title="t('editor.cancel')" :aria-label="t('editor.cancel')" @click="store.actions.closeEditor()">
         <Icon name="close" />
       </button>
     </header>
@@ -368,7 +374,15 @@ watch(
         </Transition>
       </div>
 
-      <div class="editor-hint">{{ t('editor.imageHint') }}</div>
+      <div class="editor-hint">
+        <span class="kbd">{{ modLabel }}V</span>
+        <span>{{ t('editor.imageHintPaste') }}</span>
+        <span class="hint-sep">·</span>
+        <span>{{ t('editor.imageHintDrop') }}</span>
+        <span class="hint-sep">·</span>
+        <span class="kbd">{{ modLabel }}Tab</span>
+        <span>{{ t('editor.imageHintIndent') }}</span>
+      </div>
 
       <Transition name="fade">
         <div v-if="duplicate" class="dup-warning">
@@ -419,21 +433,21 @@ watch(
   flex: 1;
   display: flex;
   flex-direction: column;
-  padding: 10px 14px 12px;
+  padding: 12px 16px;
   min-height: 0;
 }
 
 .editor-head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 10px;
   min-width: 0;
 }
 
 .mode-badge {
   flex: none;
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
 }
 
@@ -489,18 +503,18 @@ watch(
   font-weight: 400;
 }
 
-/* 顶栏徽片：分组（色点+名）/ 标签（#名）/ 触发词（虚线徽标），点击弹窗设置 */
+/* 顶栏徽片：分组（色点+名）/ 标签（#名）/ 触发词，点击弹窗设置；小按钮用 6px 圆角而非胶囊 */
 .meta-chip {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 120px;
-  padding: 2px 8px;
+  gap: 5px;
+  max-width: 130px;
+  padding: 3px 8px;
   border: 1px solid var(--sm-border);
-  border-radius: 999px;
+  border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   line-height: 16px;
   color: var(--sm-text-2);
   cursor: pointer;
@@ -574,8 +588,16 @@ watch(
 }
 
 .editor-hint {
-  font-size: 11px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
+}
+
+.hint-sep {
+  color: var(--sm-border-strong);
 }
 
 .resolve-preview {
@@ -588,7 +610,7 @@ watch(
 }
 
 .preview-label {
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
   display: block;
   margin-bottom: 4px;

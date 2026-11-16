@@ -12,7 +12,7 @@
   padding: 0;
 }
 
-/* 全局平滑滚动：所有滚动容器（弹窗正文、预览、编辑器、下拉弹层、页面）的键盘与程序化
+/* 全局平滑滚动：所有滚动容器（弹窗正文、编辑器、下拉弹层、页面）的键盘与程序化
    滚动统一走平滑动画（scroll-behavior 不影响滚轮/拖滚动条，二者本就是原生动效）。
    依赖瞬时 scrollTop 写入的容器单独覆盖回 auto，如虚拟列表的 .os-viewport（MemoList）。 */
 * {
@@ -47,7 +47,7 @@ button {
   color: inherit;
 }
 
-/* 文本类内容区域允许选择（预览、编辑器） */
+/* 文本类内容区域允许选择（列表条目、编辑器） */
 .selectable {
   user-select: text;
 }
@@ -129,8 +129,10 @@ button {
 .sm-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 6px 14px;
+  min-height: 30px;
+  padding: 5px 12px;
   border: 1px solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
@@ -145,14 +147,27 @@ button {
   border-color: var(--sm-border-strong);
 }
 
+.sm-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .sm-btn.primary {
-  background: var(--sm-accent);
-  border-color: var(--sm-accent);
+  background: var(--sm-accent-fill);
+  border-color: var(--sm-accent-fill);
   color: #fff;
 }
 
 .sm-btn.primary:hover {
-  filter: brightness(1.06);
+  background: var(--sm-accent-fill-hover);
+  border-color: var(--sm-accent-fill-hover);
+}
+
+/* 主按钮里的键帽：跟随按钮底色，不用浅色卡片打断视觉 */
+.sm-btn.primary .kbd {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #fff;
 }
 
 .sm-btn.danger {
@@ -160,6 +175,7 @@ button {
 }
 
 .sm-btn.small {
+  min-height: 26px;
   padding: 3px 10px;
   font-size: var(--sm-font-s);
 }
@@ -168,8 +184,8 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border: none;
   border-radius: var(--sm-radius-s);
   background: transparent;
@@ -185,7 +201,7 @@ button {
 }
 
 .sm-icon-btn.active {
-  color: var(--sm-accent);
+  color: var(--sm-accent-text);
 }
 
 .sm-field {
@@ -202,7 +218,8 @@ button {
 .sm-input,
 .sm-textarea {
   width: 100%;
-  padding: 7px 10px;
+  min-height: 32px;
+  padding: 6px 10px;
   border: 1px solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
@@ -229,7 +246,7 @@ button {
 /* 开关 */
 .sm-switch {
   position: relative;
-  width: 34px;
+  width: 36px;
   height: 20px;
   border-radius: 10px;
   background: var(--sm-border-strong);
@@ -252,52 +269,55 @@ button {
 }
 
 .sm-switch.on {
-  background: var(--sm-accent);
+  background: var(--sm-accent-fill);
 }
 
 .sm-switch.on::after {
-  transform: translateX(14px);
+  transform: translateX(16px);
 }
 
-/* chip（分组筛选） */
+/* 分组筛选：标签页语义，不用胶囊；激活态用底部 2px accent 卡签 */
 .sm-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 26px;
+  gap: 6px;
+  height: 28px;
   padding: 0 10px;
-  border-radius: 13px;
-  border: 1px solid var(--sm-border);
-  background: var(--sm-surface);
+  border-radius: var(--sm-radius-s);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--sm-text-2);
   cursor: pointer;
   font-size: var(--sm-font-s);
   white-space: nowrap;
   transition: background var(--sm-dur-fast) var(--sm-ease-out), color var(--sm-dur-fast) var(--sm-ease-out),
-    border-color var(--sm-dur-fast) var(--sm-ease-out);
+    border-color var(--sm-dur-fast) var(--sm-ease-out), box-shadow var(--sm-dur-fast) var(--sm-ease-out);
   flex: none;
 }
 
 .sm-chip:hover {
   background: var(--sm-hover);
+  color: var(--sm-text);
 }
 
 .sm-chip.active {
-  background: var(--sm-accent-soft);
-  border-color: var(--sm-accent);
-  color: var(--sm-accent);
+  background: var(--sm-surface);
+  border-color: var(--sm-border);
+  color: var(--sm-text);
+  box-shadow: inset 0 -2px 0 var(--sm-accent);
 }
 
 .sm-chip .dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--sm-text-3);
 }
 
 .sm-chip .count {
   color: var(--sm-text-3);
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 单选组（导入策略 / 设置项） */
@@ -320,21 +340,25 @@ button {
 
 .sm-seg button.active {
   background: var(--sm-accent-soft);
-  color: var(--sm-accent);
+  color: var(--sm-accent-text);
 }
 
-/* 键位提示 */
+/* 键位提示：全站统一的键帽形状（列表编号、底栏、帮助浮层、保存按钮共用） */
 .kbd {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
   padding: 0 5px;
   border: 1px solid var(--sm-border);
   border-bottom-width: 2px;
   border-radius: 4px;
   background: var(--sm-surface-2);
-  font-size: 11px;
-  font-family: inherit;
+  font-family: var(--sm-font-mono);
+  font-size: var(--sm-font-xs);
+  font-variant-numeric: tabular-nums;
   color: var(--sm-text-2);
-  line-height: 17px;
+  line-height: 16px;
 }
 
 /* 高亮命中 */
@@ -343,20 +367,11 @@ button {
   border-radius: 2px;
 }
 
-/* 窄窗口（宿主主窗可调宽度）：列表优先，预览面板自动隐藏（宽窗口可 Space 恢复或单击条目拉出） */
-@media (max-width: 659px) {
-  .preview {
-    display: none !important;
-  }
-}
-
 /* ---- 动效预设（Vue <Transition> / <TransitionGroup> 的 name）----
  * 全项目唯一动效入口：组件只选预设名，时长缓动全部来自 theme.css 令牌。
  * fade  纯透明度 —— 遮罩、视图切换、无位移元素的显隐；
  * slide 上滑淡入 + move —— toast、行内提示、小型列表增删（TransitionGroup）；
  * scale 缩放淡入 —— 右键菜单、悬浮快览、下拉弹层等指针附近的浮层；
- * pane  宽度生长收合 —— 预览面板贴边展开 / 收起（宽度覆写在 PreviewPane 内）；
- * fold  高度生长收合 —— 列表条目内联展开 / 收起（起止高度由组件 JS 钩子量取内联写入）；
  * pop   遮罩淡入淡出 + .modal 缩放入场 —— 所有居中弹窗（作用于遮罩一层）。
  */
 
@@ -410,42 +425,6 @@ button {
   transform: scale(0.96);
 }
 
-/* pane 宽度生长 + 淡入淡出 —— 预览面板贴边展开 / 收起（列表平滑让位，宽度覆写在组件内） */
-.pane-enter-active {
-  transition: width var(--sm-dur-slow) var(--sm-ease-out), opacity var(--sm-dur-base) var(--sm-ease-out);
-}
-
-.pane-leave-active {
-  transition: width var(--sm-dur-slow) var(--sm-ease-in-out), opacity var(--sm-dur-fast) var(--sm-ease-in);
-}
-
-.pane-enter-from,
-.pane-leave-to {
-  opacity: 0;
-}
-
-/*
- * fold 高度生长收合 + 淡入淡出 —— 列表条目内联展开 / 收起。
- * CSS 过渡不了 auto 高度：起止值由组件的 before-enter/enter、before-leave/leave 钩子
- * 量取 scrollHeight 后内联写入，这里只声明时长缓动与裁切。
- * 高度在 enter/leave 两分支上保持同时长同缓动：v-if 双分支同时动画时，
- * 行内总高度恰为旧值到新值的连续插值（摘要行收合的量与展开区长出的量互补）。
- */
-.fold-enter-active,
-.fold-leave-active {
-  overflow: hidden;
-  transition: height var(--sm-dur-slow) var(--sm-ease-in-out), opacity var(--sm-dur-base) var(--sm-ease-out);
-}
-
-.fold-leave-active {
-  transition: height var(--sm-dur-slow) var(--sm-ease-in-out), opacity var(--sm-dur-fast) var(--sm-ease-in);
-}
-
-.fold-enter-from,
-.fold-leave-to {
-  opacity: 0;
-}
-
 /* pop：遮罩自身淡入淡出；.modal 内容叠加缩放入场（遮罩单层 Transition 驱动两层动效） */
 .pop-enter-active {
   transition: opacity var(--sm-dur-slow) var(--sm-ease-out);
@@ -488,7 +467,7 @@ button {
 }
 
 /* 原生滚动条统一为细圆角样式：主列表用 OverlayScrollbars 覆盖式滚动条（不走这里），
-   其余滚动容器（设置/数据/预览/编辑器等）保持观感一致；颜色走令牌随明暗主题翻转 */
+   其余滚动容器（设置/数据/编辑器等）保持观感一致；颜色走令牌随明暗主题翻转 */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

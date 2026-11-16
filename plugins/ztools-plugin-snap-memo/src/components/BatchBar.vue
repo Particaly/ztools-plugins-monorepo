@@ -67,14 +67,14 @@ function addTag(): void {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
-  bottom: 40px;
+  bottom: 44px;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
+  gap: 8px;
+  padding: 8px 12px;
   border-radius: var(--sm-radius-m);
   background: var(--sm-surface);
-  border: 1px solid var(--sm-accent);
+  border: 1px solid var(--sm-border-strong);
   box-shadow: var(--sm-shadow-2);
   z-index: 45;
   max-width: calc(100% - 24px);
@@ -84,6 +84,7 @@ function addTag(): void {
   font-size: var(--sm-font-s);
   font-weight: 600;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .batch-select {

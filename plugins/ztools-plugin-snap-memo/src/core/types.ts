@@ -3,6 +3,26 @@
  * 本模块是纯类型与常量，禁止引入 Vue / platform 依赖。
  */
 
+import type { SmartCopyType } from './smartCopy/types'
+
+export type { SmartCopyType } from './smartCopy/types'
+
+/** 智能复制各识别类型默认全开（键集合与 core/smartCopy/types.ts 的 SMART_COPY_TYPES 一致）。 */
+export const DEFAULT_SMART_COPY_TYPES: Record<SmartCopyType, boolean> = {
+  url: true,
+  email: true,
+  phone: true,
+  ip: true,
+  hostPort: true,
+  filePath: true,
+  command: true,
+  token: true,
+  otp: true,
+  tracking: true,
+  keyValue: true,
+  mixed: true
+}
+
 /**
  * 备忘内嵌图片（图文混排）：像素存独立桩文档 `sm/att/<id>` 的附件，
  * 正文用 `{img:<id>}` 标记引用（见 core/inlineImage.ts），同一图可多处引用。
@@ -83,18 +103,29 @@ export type ListMode = 'brief' | 'full'
 /** 主题模式：system 跟随系统（默认），light 亮色，dark 暗色。 */
 export type ThemeMode = 'system' | 'light' | 'dark'
 
+/**
+ * 智能快捷复制设置：自动识别便签里值得一键复制的内容（展示层叠加标记，不改原文）。
+ * 反引号手动标记始终优先；识别类型开关与设置页一一对应。
+ */
+export interface SmartCopySettings {
+  /** 自动识别总开关（规则层）。 */
+  enabled: boolean
+  /** 各识别类型开关（缺省类型视为开启，由 sanitize 补全）。 */
+  types: Record<SmartCopyType, boolean>
+  /** 第二层 LLM 辅助识别（默认关闭；需宿主提供 AI 能力）。 */
+  llmEnabled: boolean
+}
+
 export interface Settings {
   schemaVersion: number
   /** 回车默认行为；Shift+回车恒为反向动作（粘贴↔仅复制）。 */
   enterAction: EnterAction
   sortBy: SortBy
   density: Density
-  /** 列表条目展示模式；条目自身的展开按钮在该值基础上取反。 */
+  /** 列表条目展示模式：brief 简洁（标题 + 两行摘要），full 完整（条目内平铺全部内容）。 */
   listMode: ListMode
   /** 主题模式：跟随系统 / 亮色 / 暗色。 */
   themeMode: ThemeMode
-  /** 预览面板总开关：false 彻底停用（面板不可再展开，快捷键与点击均无效），true 启用且进入插件时分栏显示。 */
-  showPreviewPane: boolean
   /** 粘贴后恢复原剪贴板内容。 */
   restoreClipboard: boolean
   /** 记录使用次数与最近使用时间。 */
@@ -103,6 +134,8 @@ export interface Settings {
   imageOcrEnabled: boolean
   /** 「图片」筛选下用网格墙展示（true）还是普通列表行（false）。 */
   imageGridView: boolean
+  /** 智能快捷复制（自动识别 + 类型开关 + LLM 辅助）。 */
+  smartCopy: SmartCopySettings
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -112,11 +145,11 @@ export const DEFAULT_SETTINGS: Settings = {
   density: 'comfortable',
   listMode: 'brief',
   themeMode: 'system',
-  showPreviewPane: true,
   restoreClipboard: false,
   recordUsage: true,
   imageOcrEnabled: false,
-  imageGridView: false
+  imageGridView: false,
+  smartCopy: { enabled: true, types: DEFAULT_SMART_COPY_TYPES, llmEnabled: false }
 }
 
 /** db 文档 ID 约定：每条备忘一个文档，分组/设置/快照各自独立文档；
@@ -126,7 +159,9 @@ export const DOC_PREFIX = {
   image: 'sm/att/',
   groups: 'sm/groups',
   settings: 'sm/settings',
-  backup: 'sm/backup'
+  backup: 'sm/backup',
+  /** 智能复制「忽略这条」名单（字符串数组，存内容的 FNV 哈希而非原文，避免敏感内容落盘）。 */
+  smartIgnores: 'sm/smart-ignores'
 } as const
 
 /** dbStorage 轻量键。 */

@@ -36,8 +36,17 @@ import {
   type GroupFilter,
   type Memo,
   type MemoImage,
-  type Settings
+  type Settings,
+  type SmartCopySettings,
+  type SmartCopyType
 } from '../core/types'
+import type { SmartMatch } from '../core/smartCopy/types'
+import {
+  buildLlmUserPrompt,
+  parseLlmResponse,
+  SMART_LLM_SYSTEM_PROMPT,
+  SMART_LLM_TIMEOUT_MS
+} from '../core/smartCopy/llm'
 import { dataUrlBytes, exceedsImageLimit, fnv1aHash, imageDimensions, normalizeImagePayload, parseDataUrl, base64ToBytes } from '../core/image'
 import {
   IMG_TOKEN_RE,
@@ -54,13 +63,6 @@ import { bytesToBlobUrl, generateThumb, THUMB_LARGE_MAX, THUMB_SMALL_MAX } from 
 import { t } from '../i18n/zh-CN'
 
 export type ViewName = 'list' | 'editor' | 'settings' | 'data'
-
-/**
- * 预览面板两态：split 列表+面板分栏（默认）；hidden 仅列表（面板收起）。
- * 设置项 showPreviewPane 是面板总开关：关闭即彻底停用（hidden 且不可再展开，
- * Space / ⌘/Ctrl+P / 单击条目均无效），开启时进入插件初始为 split。
- */
-export type PreviewMode = 'split' | 'hidden'
 
 export interface Toast {
   id: number
@@ -95,18 +97,12 @@ export interface PendingPaste {
   copyOnly: boolean
 }
 
-/** 右键菜单状态：屏幕坐标 + 目标条目。 */
+/** 右键菜单状态：屏幕坐标 + 目标条目（memoId）或智能复制命中片段（smartMatch，二选一）。 */
 export interface ContextMenuState {
   x: number
   y: number
-  memoId: string
-}
-
-/** 预览面板行内编辑草稿：仅文本条目，直接改标题与正文；非 null 即处于编辑态。 */
-export interface PreviewEditDraft {
-  memoId: string
-  title: string
-  content: string
+  memoId?: string
+  smartMatch?: SmartMatch
 }
 
 /** 应用内确认对话框（替代原生 window.confirm，宿主 WebView 可能禁用原生对话框）。 */
@@ -174,10 +170,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     editorMeta: null as EditorMetaField | null,
     /** 分组管理弹窗（列表视图上的浮层）：全局键盘路由需感知，Esc 先关弹窗而不是退出插件 */
     showGroupManager: false,
-    /** 预览面板显隐（showPreviewPane=false 时恒为 hidden 且不可展开，见 togglePreviewPane）。 */
-    previewMode: 'split' as PreviewMode,
-    /** 预览面板行内编辑草稿：焦点在标题/正文输入框时存在，失焦自动保存后置 null。 */
-    previewEdit: null as PreviewEditDraft | null,
     /** 条目右键菜单（屏幕坐标定位；null 表示关闭）。 */
     contextMenu: null as ContextMenuState | null,
     revealSensitive: new Set<string>(),
@@ -189,8 +181,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     confirm: null as ConfirmState | null,
     /** 快捷键帮助浮层。 */
     helpVisible: false,
-    /** 列表内联展开的条目 ID（与 listMode='full' 叠加取反；会话内状态，不持久化）。 */
-    expandedItems: new Set<string>(),
     /** 图片全屏浮层（null 表示关闭）；←/→ 在当前列表全部图片（跨条目展开）间切换。 */
     lightbox: null as LightboxState | null,
     toasts: [] as Toast[],
@@ -210,7 +200,11 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     /** 全尺寸展示 Blob URL 缓存（展开区/全屏查看用，淘汰时 revoke）。 */
     imageDisplays: {} as Record<string, string>,
     /** 正在进行 OCR 的 memoId 集合，用于按钮 loading 态与防重入。 */
-    ocrRunning: new Set<string>()
+    ocrRunning: new Set<string>(),
+    /** 智能复制「忽略这条」名单（内容的 FNV 哈希；展示层据此隐藏命中，相同内容不再标记）。 */
+    smartIgnores: [] as string[],
+    /** LLM 辅助识别的会话级结果缓存（片段文本 FNV 哈希 → 命中；空数组也占位表示已完成）。 */
+    smartLlm: {} as Record<string, SmartMatch[]>
   })
 
   // 图片缓存访问顺序（LRU）；与对应缓存对象的键集合保持一致
@@ -221,7 +215,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   /** 最近一次可撤销动作（Mod+Z 触发）；随新的可撤销动作覆盖。 */
   let lastUndoAction: (() => void) | null = null
 
-  // JSON 导入的中间状态（预览面板用）
+  // JSON 导入的中间状态（数据页导入预览用）
   const lastImportPayload = ref<ExportPayload | null>(null)
   const importPlan = ref<ImportPlan | null>(null)
 
@@ -333,6 +327,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.memos = data.memos
     state.groups = data.groups
     state.settings = data.settings
+    state.smartIgnores = repo.loadSmartIgnores()
     state.brokenDocs = countBrokenDocs()
     if (state.brokenDocs > 0) toast(t('toasts.dbBroken', { count: state.brokenDocs }), { kind: 'error' })
   }
@@ -384,7 +379,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   function init(): void {
     reload()
     seedIfNeeded()
-    state.previewMode = state.settings.showPreviewPane ? 'split' : 'hidden'
     applyTheme()
     state.backupAt = repo.loadBackup()?.savedAt ?? null
     reconcileKeywordFeatures()
@@ -393,7 +387,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
 
   /** 云端数据到达（onDbPull）：编辑中不打断，其余情况刷新列表。 */
   function onDbSync(): void {
-    if (!state.ready || state.editor !== null || state.previewEdit !== null) return
+    if (!state.ready || state.editor !== null) return
     reload()
     reconcileKeywordFeatures()
     toast(t('toasts.dbSynced'), { kind: 'info' })
@@ -1444,11 +1438,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   function updateSetting<K extends keyof Settings>(key: K, value: Settings[K]): void {
     state.settings = { ...state.settings, [key]: value }
     repo.saveSettings(state.settings)
-    if (key === 'showPreviewPane') state.previewMode = value ? 'split' : 'hidden'
     if (key === 'themeMode') applyTheme()
-    // 切换列表展示模式时清空条目级展开开关：模式切换是全局重置，
-    // 避免旧开关在 XOR 语义下把刚展开的条目又收起来
-    if (key === 'listMode') state.expandedItems.clear()
   }
 
   function clearUsage(): void {
@@ -1462,6 +1452,79 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     toast(t('toasts.usageCleared'), { kind: 'success' })
   }
 
+  // ---------- 智能快捷复制 ----------
+
+  /** 「忽略这条」名单上限（条数）：FIFO 淘汰，防止单文档无限膨胀。 */
+  const SMART_IGNORE_MAX = 500
+  /** LLM 结果会话缓存上限（条数）：超出淘汰最早写入的键。 */
+  const SMART_LLM_CACHE_MAX = 120
+  /** LLM 请求防抖毫秒数：渲染层连续触发时只发最后一次。 */
+  const SMART_LLM_DEBOUNCE_MS = 500
+
+  /** 在途 LLM 请求的防抖定时器（片段哈希 → timer），去重与防抖共用。 */
+  const smartLlmTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  /** 更新智能复制子设置（整体替换该键，保持 updateSetting 单一持久化通道）。 */
+  function patchSmartCopySettings(patch: Partial<SmartCopySettings>): void {
+    updateSetting('smartCopy', { ...state.settings.smartCopy, ...patch })
+  }
+
+  /** 翻转单个识别类型开关（设置页与识别结果上的「此类型不再识别」共用）。 */
+  function toggleSmartCopyType(type: SmartCopyType, on: boolean): void {
+    patchSmartCopySettings({ types: { ...state.settings.smartCopy.types, [type]: on } })
+  }
+
+  /** 「忽略这条」：按内容 FNV 哈希入名单并持久化（不存原文，敏感内容不落盘）。 */
+  function ignoreSmartMatch(text: string): void {
+    const hash = fnv1aHash(text)
+    if (state.smartIgnores.includes(hash)) return
+    const next = [...state.smartIgnores, hash].slice(-SMART_IGNORE_MAX)
+    state.smartIgnores = next
+    if (!repo.saveSmartIgnores(next)) toast(t('toasts.saveFailed'), { kind: 'error' })
+  }
+
+  /**
+   * 请求对片段做 LLM 辅助识别（RichText 渲染未覆盖片段时调用）：
+   * 条件不满足（总开关/LLM 开关关、平台无 AI、长度不符）直接跳过；
+   * 命中会话缓存或已有在途请求则去重；否则 500ms 防抖后发起。
+   * 异步 fire-and-forget：不阻塞渲染，失败静默降级为仅规则层（写入空结果占位避免重复请求）。
+   */
+  function requestSmartLlm(chunk: string): void {
+    const sc = state.settings.smartCopy
+    if (!sc.enabled || !sc.llmEnabled || platform.ai === null) return
+    const hash = fnv1aHash(chunk)
+    if (state.smartLlm[hash] || smartLlmTimers.has(hash)) return
+    smartLlmTimers.set(
+      hash,
+      setTimeout(() => {
+        smartLlmTimers.delete(hash)
+        void runSmartLlm(hash, chunk)
+      }, SMART_LLM_DEBOUNCE_MS)
+    )
+  }
+
+  /** 真正发起宿主 AI 调用并把解析回位后的命中写入会话缓存（响应式，渲染层自动合并）。 */
+  async function runSmartLlm(hash: string, chunk: string): Promise<void> {
+    if (state.smartLlm[hash]) return
+    try {
+      const raw = await platform.ai?.chat(
+        [
+          { role: 'system', content: SMART_LLM_SYSTEM_PROMPT },
+          { role: 'user', content: buildLlmUserPrompt(chunk) }
+        ],
+        { timeoutMs: SMART_LLM_TIMEOUT_MS }
+      )
+      // 片段本身来自"规则层未覆盖区间"，段内无规则命中可重叠，taken 传空
+      state.smartLlm[hash] = raw ? parseLlmResponse(raw, chunk, 0, []) : []
+    } catch {
+      state.smartLlm[hash] = []
+    }
+    const keys = Object.keys(state.smartLlm)
+    if (keys.length > SMART_LLM_CACHE_MAX) {
+      for (const key of keys.slice(0, keys.length - SMART_LLM_CACHE_MAX)) delete state.smartLlm[key]
+    }
+  }
+
   // ---------- 敏感遮罩 ----------
 
   function toggleReveal(id: string): void {
@@ -1469,127 +1532,21 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     else state.revealSensitive.add(id)
   }
 
-  // ---------- 列表内联展开 ----------
-
-  /** 切换条目内联展开；生效状态与 listMode='full' 取反叠加（组件负责 XOR）。 */
-  function toggleExpanded(id: string): void {
-    if (state.expandedItems.has(id)) state.expandedItems.delete(id)
-    else state.expandedItems.add(id)
-  }
-
-  /**
-   * 键盘 Space：等价于鼠标单击选中条目——切换内联展开（展开↔收起），
-   * 并拉出收起的预览面板（与条目单击同语义：面板只会被拉出、不会被 Space 收起；
-   * 设置停用面板时 expandPreviewPane 为无操作）。列表为空时无操作。
-   */
-  function activateSelection(): void {
-    const memo = selectedMemo.value
-    if (!memo) return
-    if (state.previewMode === 'hidden') expandPreviewPane()
-    toggleExpanded(memo.id)
-  }
-
   // ---------- 条目右键菜单 ----------
 
-  /** 打开条目右键菜单（顺带选中该条目，预览面板同步跟随）。 */
+  /** 打开条目右键菜单（顺带选中该条目）。 */
   function openContextMenu(x: number, y: number, memoId: string): void {
     state.contextMenu = { x, y, memoId }
     state.selectionId = memoId
   }
 
+  /** 打开智能复制命中片段的右键菜单（复制 / 忽略这条 / 此类型不再识别）。 */
+  function openSmartMatchMenu(x: number, y: number, match: SmartMatch): void {
+    state.contextMenu = { x, y, smartMatch: match }
+  }
+
   function closeContextMenu(): void {
     state.contextMenu = null
-  }
-
-  // ---------- 预览面板：显隐切换（面板头部收起 / 收起态右缘拉出）与行内编辑 ----------
-
-  /**
-   * 预览面板显隐切换（Space 与 ⌘/Ctrl+P 共用）：可见（分栏）→ 收起；收起 → 显示。
-   * 设置停用面板（showPreviewPane=false）时为无操作。条目点击不走这里（只会拉出面板）。
-   * 完整编辑（原「全屏编辑」态）统一走编辑器视图（editMemo），不再有第二套全屏编辑样式。
-   */
-  function togglePreviewPane(): void {
-    if (!state.settings.showPreviewPane) return
-    applyPreviewMode(state.previewMode === 'hidden' ? 'split' : 'hidden')
-  }
-
-  /** 显示预览面板（收起后单击折叠条目拉出；已显示或设置停用时保持）。 */
-  function expandPreviewPane(): void {
-    if (!state.settings.showPreviewPane) return
-    applyPreviewMode('split')
-  }
-
-  /** 面板头部 ► 按钮：收起面板（收起态保持）。 */
-  function collapsePreviewPane(): void {
-    applyPreviewMode('hidden')
-  }
-
-  /** 统一落地模式切换：离开可见态先自动保存行内编辑（视同失焦）。 */
-  function applyPreviewMode(mode: PreviewMode): void {
-    if (mode !== state.previewMode && state.previewMode !== 'hidden') commitPreviewEdit()
-    state.previewMode = mode
-  }
-
-  /**
-   * 进入预览面板行内编辑：以当前选中文本条目为草稿。
-   * 仅纯文本条目可编辑（含图条目走完整编辑器，避免行内文本域暴露图片标记）；
-   * 敏感遮罩的拦截由组件负责（需先点眼睛揭示）。
-   */
-  function beginPreviewEdit(): void {
-    const memo = selectedMemo.value
-    if (!memo || (memo.images?.length ?? 0) > 0) return
-    state.previewEdit = { memoId: memo.id, title: memo.title, content: memo.content }
-  }
-
-  /** 更新行内编辑草稿（组件经此写入，避免直接改 state）。 */
-  function patchPreviewEdit(patch: Partial<Pick<PreviewEditDraft, 'title' | 'content'>>): void {
-    if (state.previewEdit) state.previewEdit = { ...state.previewEdit, ...patch }
-  }
-
-  /**
-   * 结束行内编辑并自动保存；失焦 / Esc / Mod+Enter / 收起面板 / 插件重入共用。
-   * 内容超限时提示并保留草稿（保持编辑态让用户修改）；无改动或草稿已失效则静默清除。
-   */
-  function commitPreviewEdit(): void {
-    const draft = state.previewEdit
-    if (!draft) return
-    const memo = state.memos.find((m) => m.id === draft.memoId)
-    if (!memo) {
-      state.previewEdit = null
-      return
-    }
-    const content = draft.content.replace(/\r\n/g, '\n')
-    if (new Blob([content]).size > CONTENT_MAX_BYTES) {
-      toast(t('toasts.contentTooLarge'), { kind: 'error' })
-      return
-    }
-    state.previewEdit = null
-    if (memo.title === draft.title.trim() && memo.content === content) return
-    const before = { title: memo.title, content: memo.content }
-    Object.assign(memo, { title: draft.title.trim(), content, updatedAt: Date.now() })
-    if (!repo.saveMemo(memo)) {
-      toast(t('toasts.saveFailed'), { kind: 'error' })
-      return
-    }
-    syncKeywordFeature(memo)
-    // 行内编辑也可撤销：误触失焦导致的无意修改可回退
-    toast(t('toasts.saved'), {
-      kind: 'success',
-      duration: 1400,
-      actionLabel: t('toasts.undo'),
-      onAction: () => {
-        Object.assign(memo, { ...before, updatedAt: Date.now() })
-        if (repo.saveMemo(memo)) syncKeywordFeature(memo)
-      }
-    })
-  }
-
-  /**
-   * 放弃行内编辑草稿并回到预览（Esc）：不落盘、不提示；
-   * 保存路径仍是失焦 / Mod+Enter（commitPreviewEdit）。
-   */
-  function cancelPreviewEdit(): void {
-    state.previewEdit = null
   }
 
   // ---------- 图片全屏与系统查看器 ----------
@@ -1931,7 +1888,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       state.settings = { ...plan.settingsToApply }
       repo.saveSettings(state.settings)
       applyTheme()
-      state.previewMode = state.settings.showPreviewPane ? 'split' : 'hidden'
     }
     toast(
       t('toasts.imported', { add: plan.memosToAdd.length, update: plan.memosToUpdate.length, skip: plan.memosUnchanged.length }),
@@ -2048,8 +2004,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
 
   function handleEnter(action: { code: string; type: string; payload: unknown }): void {
     state.enterCount += 1
-    // 插件隐藏期间行内编辑可能未触发失焦（宿主不派发 blur），重入时兜底自动保存
-    commitPreviewEdit()
     reload()
     if (action.code.startsWith('smkw/')) {
       const id = action.code.slice('smkw/'.length)
@@ -2114,15 +2068,13 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.view = 'list'
   }
 
-  /** 插件隐藏/退出：行内编辑落库 + 编辑器草稿保存。 */
+  /** 插件隐藏/退出：编辑器草稿保存。 */
   function handleOut(): void {
-    commitPreviewEdit()
     saveDraft()
   }
 
   /** 插件分离到独立窗口：同 handleOut（宿主分离时不触发 onPluginOut）。 */
   function handleDetach(): void {
-    commitPreviewEdit()
     saveDraft()
   }
 
@@ -2209,19 +2161,15 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       reorderGroup,
       setGroupManagerOpen,
       updateSetting,
+      patchSmartCopySettings,
+      toggleSmartCopyType,
+      ignoreSmartMatch,
+      requestSmartLlm,
       clearUsage,
       toggleReveal,
-      toggleExpanded,
-      activateSelection,
       openContextMenu,
+      openSmartMatchMenu,
       closeContextMenu,
-      togglePreviewPane,
-      expandPreviewPane,
-      collapsePreviewPane,
-      beginPreviewEdit,
-      patchPreviewEdit,
-      commitPreviewEdit,
-      cancelPreviewEdit,
       applyTheme,
       setSystemDark,
       openLightboxForMemo,

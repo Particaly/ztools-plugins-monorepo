@@ -9,7 +9,8 @@
  * 点击格子直接进入全屏查看（←/→ 翻页）；多选模式自动回落列表行。
  * 可见行（或格子）统一在此触发缩略图预取（store 内限流生成）。
  * 滚动条为 OverlayScrollbars 覆盖式虚拟滚动条（悬浮、自动隐藏、随明暗主题变色）：
- * 真实滚动元素是 OS 在内部创建的 .os-viewport，本组件的 scroller ref 指向它。
+ * 真实滚动元素是 OS 在内部创建的 viewport（v2 无 .os-viewport 类，以
+ * data-overlayscrollbars-viewport 属性标识），本组件的 scroller ref 指向它。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { OverlayScrollbars } from 'overlayscrollbars'
@@ -24,7 +25,8 @@ const props = defineProps<{ store: AppStore }>()
 
 /** 滚动容器根（OverlayScrollbars 宿主；本身不滚动）。 */
 const hostEl = ref<HTMLElement | null>(null)
-/** 实际滚动元素（OS 内部创建的 .os-viewport）：scrollTop 读写、尺寸测量、scroll 事件都走它。 */
+/** 实际滚动元素（OS 内部创建的 viewport，以 data-overlayscrollbars-viewport 属性标识）：
+ *  scrollTop 读写、尺寸测量、scroll 事件都走它。 */
 const scroller = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewportH = ref(420)
@@ -37,10 +39,10 @@ let osInstance: ReturnType<typeof OverlayScrollbars> | null = null
 const VIRTUAL_THRESHOLD = 300
 const BUFFER = 6
 /** 行间距（px）；与样式里 .row 的下边距保持一致，偏移量按“行高 + 间距”累加。 */
-const ROW_GAP = 6
+const ROW_GAP = 8
 /** 网格最小格宽与格间距（px）；列数 = 内容宽 / 最小格宽。 */
 const GRID_MIN_CELL = 132
-const GRID_GAP = 6
+const GRID_GAP = 8
 
 const items = computed(() => props.store.computed.visibleMemos.value)
 
@@ -59,7 +61,8 @@ const gridMode = computed(
 const heights = ref(new Map<string, number>())
 const heightVersion = ref(0)
 
-const estimate = computed(() => (props.store.state.settings.density === 'compact' ? 48 : 84))
+/** 未渲染行的行高估算（字号放大后同步抬高；虚拟模式滚动定位用，实测值会覆盖）。 */
+const estimate = computed(() => (props.store.state.settings.density === 'compact' ? 56 : 96))
 
 /** 记录一次实测高度；变化超过阈值才置脏，避免亚像素抖动触发重算。 */
 function measure(id: string, h: number): void {
@@ -166,11 +169,9 @@ function cellTitle(memo: Memo): string {
   return head.trim() || t('imageMemo')
 }
 
-/** 格子点击：选中并全屏查看（敏感遮罩条目只选中，先揭示再看）；
- * 预览面板收起时一并拉出（关掉大图后即回到分栏预览）。 */
+/** 格子点击：选中并全屏查看（敏感遮罩条目只选中，先揭示再看）。 */
 function onCellClick(memo: Memo): void {
   props.store.actions.selectMemo(memo.id)
-  if (props.store.state.previewMode === 'hidden') props.store.actions.expandPreviewPane()
   if (!(memo.sensitive && !props.store.state.revealSensitive.has(memo.id))) {
     props.store.actions.openLightboxForMemo(memo.id)
   }
@@ -226,7 +227,7 @@ function syncObservation(): void {
   }
 }
 
-/** 实测回调：视口上方的行高度变化时补偿滚动位置，防止展开/收起上面的条目时内容跳走。 */
+/** 实测回调：视口上方的行高度变化时补偿滚动位置，防止图片加载等导致上方内容跳动。 */
 function onRowResize(entry: ResizeObserverEntry): void {
   const node = entry.target as HTMLElement
   const id = node.dataset.memoId
@@ -274,11 +275,25 @@ onBeforeUnmount(() => {
   scroller.value = null
 })
 
-// 渲染集合变化（滚动窗口移动 / 数据变化）后重挂观察集合
+// 渲染集合变化（滚动窗口移动 / 数据变化）后重挂观察集合。
+// 必须 post-flush：store 的 init 在 App 的 onMounted 里执行（晚于本组件挂载），
+// 首次加载数据到达时列表轨道尚未渲染，pre 时机拿到 trackRef 仍是 null，
+// 只能靠这一次机会测量，错过（windowed 不再变化）就永远不会实测行高，
+// 键盘选中跟随、虚拟滚动窗口、拖拽落点全部退化成估算值。
+// post 同时保证测到的是本次渲染后的新 DOM，而不是即将被替换的旧 DOM。
 watch(
   () => windowed.value.map((m) => m.id).join(','),
-  () => syncObservation()
+  () => syncObservation(),
+  { flush: 'post' }
 )
+
+// 网格 ↔ 列表切换会整棵重挂列表轨道（windowed 不变、上面的 watcher 不触发），
+// 切回列表后补一次重挂观察，避免行高实测与 RO 跟随失效
+watch(gridMode, async (grid) => {
+  if (grid) return
+  await nextTick()
+  syncObservation()
+})
 
 // 可见集合统一预取缩略图（列表行与网格格子共用；store 内幂等 + 限流）
 watch(
@@ -401,7 +416,7 @@ async function seedExamples(): Promise<void> {
   <div ref="hostEl" class="memo-scroll" @pointermove="moveDrag" @pointerup="endDrag" @pointercancel="endDrag">
     <div v-if="emptyKind !== 'ok'" class="empty">
       <template v-if="emptyKind === 'none'">
-        <Icon name="bolt" :size="30" />
+        <Icon name="note" :size="28" />
         <p class="empty-title">{{ t('emptyTitle') }}</p>
         <p class="empty-hint">{{ t('emptyHint') }}</p>
         <div class="empty-actions">
@@ -470,7 +485,6 @@ async function seedExamples(): Promise<void> {
         <MemoItem
           :store="store"
           :memo="memo"
-          :index="range.start + i"
           :selected="memo.id === store.state.selectionId"
           :query="store.state.query"
           :drag-enabled="canDrag"
@@ -487,18 +501,20 @@ async function seedExamples(): Promise<void> {
   position: relative;
   /* 内容边距必须放在宿主上：OS 初始化时会给视口写内联 padding:0（内联样式压过任何样式表规则），
      而宿主的内联样式 OS 不会改写。边距同时是悬浮滚动条的留白带，滑块落在留白内不压内容。 */
-  padding: 8px 10px 10px;
+  padding: 4px 12px 12px;
 }
 
 /* 全局平滑滚动规则（base.css）的例外：虚拟列表必须瞬时定位——
    行高补偿、键盘跟随、拖拽自动滚动都依赖 scrollTop 同步写入，
-   平滑动画会让补偿失效并在快速导航时产生拖影。 */
-.memo-scroll :deep(.os-viewport) {
+   平滑动画会让补偿失效并在快速导航时产生拖影。
+   注意 OS v2 的视口元素没有 .os-viewport 类，只有 data-overlayscrollbars-viewport 属性，
+   类名选择器永远匹配不上，异常会静默失效（视口继承 * 的 scroll-behavior: smooth）。 */
+.memo-scroll :deep([data-overlayscrollbars-viewport]) {
   scroll-behavior: auto;
 }
 
 .row {
-  margin-bottom: 6px; /* 与 ROW_GAP 常量一致；虚拟模式下由偏移量接管 */
+  margin-bottom: 8px; /* 与 ROW_GAP 常量一致；虚拟模式下由偏移量接管 */
 }
 
 .memo-track.virtual {
@@ -526,7 +542,7 @@ async function seedExamples(): Promise<void> {
 
 .grid-cell.selected {
   border-color: var(--sm-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sm-accent) 35%, transparent);
+  box-shadow: 0 0 0 1px var(--sm-accent);
 }
 
 .grid-img {
@@ -554,7 +570,7 @@ async function seedExamples(): Promise<void> {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 12px;
   color: var(--sm-text-3);
 }
 

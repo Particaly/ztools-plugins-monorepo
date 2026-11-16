@@ -315,9 +315,9 @@ onBeforeUnmount(() => {
   gap: 3px;
   max-width: 100%;
   padding: 1px 4px 1px 8px;
-  border-radius: 11px;
+  border-radius: var(--sm-radius-s);
   background: var(--sm-accent-soft);
-  color: var(--sm-accent);
+  color: var(--sm-accent-text);
   font-size: var(--sm-font-s);
   line-height: 18px;
 }

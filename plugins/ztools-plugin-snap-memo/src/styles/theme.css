@@ -1,14 +1,18 @@
 /**
  * 主题变量：明/暗两套，全部颜色走 CSS 变量（不写死）；
  * 强调色优先取宿主注入的 --plugin-primary-color（ZTools 主题色），缺失时回退品牌蓝。
- * 字号 4 级、圆角 3 级、阴影 2 级；行高由密度 data-density 控制。
+ * 字号 5 级、圆角 3 级、阴影 2 级；行高由密度 data-density 控制。
  * 动效令牌：时长 5 级、缓动 4 级、位移 2 级 —— 全项目一切 transition/animation
  * 只允许引用这些变量，禁止硬编码时长与曲线（预设见 base.css「动效预设」段）。
  */
 
 :root {
   --sm-accent: var(--plugin-primary-color, #4f6ef7);
-  --sm-accent-soft: color-mix(in srgb, var(--sm-accent) 12%, transparent);
+  --sm-accent-soft: color-mix(in srgb, var(--sm-accent) 10%, transparent);
+  /* 文本/主按钮用的 accent：在 accent 上压一层墨色，保证白字达到 4.5:1 */
+  --sm-accent-fill: color-mix(in srgb, var(--sm-accent) 90%, #0a0f1e);
+  --sm-accent-fill-hover: color-mix(in srgb, var(--sm-accent) 82%, #0a0f1e);
+  --sm-accent-text: color-mix(in srgb, var(--sm-accent) 74%, #0a0f1e);
 
   --sm-bg: #f7f8fa;
   --sm-surface: #ffffff;
@@ -17,20 +21,22 @@
   --sm-border-strong: #cfd4dc;
   --sm-text: #1f2430;
   --sm-text-2: #5a6272;
-  --sm-text-3: #9aa1af;
+  --sm-text-3: #6b7382;
   --sm-hover: #f2f4f8;
-  --sm-selected: #edf1fd;
+  /* 选中态只做轻微 accent 底色，选中标记由左侧 2px 卡签承担 */
+  --sm-selected: color-mix(in srgb, var(--sm-accent) 7%, var(--sm-surface));
   --sm-danger: #d64541;
   --sm-success: #2f9e68;
   --sm-warning-bg: #fff7e6;
   --sm-warning-text: #8a6116;
   --sm-mask: rgba(31, 36, 48, 0.4);
-  --sm-highlight: rgba(255, 200, 0, 0.35);
+  --sm-highlight: rgba(255, 200, 0, 0.32);
 
-  --sm-font-s: 12px;
-  --sm-font-m: 13px;
-  --sm-font-l: 15px;
-  --sm-font-xl: 18px;
+  --sm-font-xs: 12px;
+  --sm-font-s: 13px;
+  --sm-font-m: 14px;
+  --sm-font-l: 17px;
+  --sm-font-xl: 20px;
 
   /* ---- 字体 ----
      英文走 Maple Mono（等宽）、中文走阿里巴巴普惠体 3.0，均由 core/fonts.ts 在安装后
@@ -47,9 +53,6 @@
 
   --sm-shadow-1: 0 1px 2px rgba(20, 24, 34, 0.06);
   --sm-shadow-2: 0 8px 28px rgba(20, 24, 34, 0.14);
-
-  --sm-row-h: 64px;
-  --sm-row-gap: 4px;
 
   /* ---- 动效令牌 · 时长 ---- */
   --sm-dur-instant: 50ms; /* 跟手交互（滚轮缩放、拖拽微跟随） */
@@ -87,9 +90,11 @@
   --sm-border-strong: #454c59;
   --sm-text: #e8eaf0;
   --sm-text-2: #a8afc0;
-  --sm-text-3: #6c7484;
+  --sm-text-3: #8a92a2;
+  /* 深色底上的 accent 文字要提亮，和浅色底相反 */
+  --sm-accent-text: color-mix(in srgb, var(--sm-accent) 70%, #ffffff);
   --sm-hover: #2b3039;
-  --sm-selected: #2b3350;
+  --sm-selected: color-mix(in srgb, var(--sm-accent) 10%, var(--sm-surface));
   --sm-danger: #e5695f;
   --sm-success: #4fc98a;
   --sm-warning-bg: #3a3320;
@@ -99,8 +104,4 @@
 
   --sm-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3);
   --sm-shadow-2: 0 8px 28px rgba(0, 0, 0, 0.45);
-}
-
-[data-density='compact'] {
-  --sm-row-h: 48px;
 }

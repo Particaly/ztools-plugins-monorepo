@@ -149,26 +149,33 @@ function restoreBackup(): void {
 .data {
   flex: 1;
   overflow-y: auto;
-  padding: 12px 16px;
+  padding: 16px 20px 24px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 20px;
 }
 
 .page-title {
   font-size: var(--sm-font-l);
+  font-weight: 600;
 }
 
 .block {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
+/* 分组标题只承担结构，比按钮更轻 */
 .block h3 {
-  font-size: var(--sm-font-m);
-  color: var(--sm-text-2);
+  font-size: var(--sm-font-xs);
+  color: var(--sm-text-3);
   font-weight: 600;
+}
+
+/* 单按钮块不拉伸整行（恢复备份这类） */
+.block > .sm-btn {
+  align-self: flex-start;
 }
 
 .btn-grid {
@@ -180,7 +187,7 @@ function restoreBackup(): void {
 .import-preview {
   border: 1px solid var(--sm-border);
   border-radius: var(--sm-radius-m);
-  padding: 10px 12px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -204,8 +211,10 @@ function restoreBackup(): void {
 }
 
 .hint-text {
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
+  line-height: 1.6;
+  max-width: 620px;
 }
 
 .warn-text {

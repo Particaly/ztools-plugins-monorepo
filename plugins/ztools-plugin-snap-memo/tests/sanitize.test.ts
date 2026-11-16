@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { sanitizeGroup, sanitizeGroupList, sanitizeMemo, sanitizeSettings } from '../src/core/sanitize'
+import { DEFAULT_SETTINGS } from '../src/core/types'
 
 describe('sanitizeMemo 脏数据容错', () => {
   it('完整数据原样通过', () => {
@@ -121,6 +122,23 @@ describe('sanitizeSettings', () => {
   it('合法值保留', () => {
     const s = sanitizeSettings({ enterAction: 'copy', sortBy: 'manual', density: 'compact', recordUsage: false })
     expect(s).toMatchObject({ enterAction: 'copy', sortBy: 'manual', density: 'compact', recordUsage: false })
+  })
+
+  it('smartCopy 缺失回退默认（旧版设置自动获得），坏形整体回退', () => {
+    const s = sanitizeSettings({ enterAction: 'paste' })
+    expect(s.smartCopy).toEqual({ enabled: true, llmEnabled: false, types: { ...DEFAULT_SETTINGS.smartCopy.types } })
+    expect(sanitizeSettings({ smartCopy: 'junk' }).smartCopy.enabled).toBe(true)
+  })
+
+  it('smartCopy 合法值保留，类型开关白名单收敛、缺省键补 true', () => {
+    const s = sanitizeSettings({
+      smartCopy: { enabled: false, llmEnabled: true, types: { url: false, token: true, magic: true } }
+    })
+    expect(s.smartCopy.enabled).toBe(false)
+    expect(s.smartCopy.llmEnabled).toBe(true)
+    expect(s.smartCopy.types.url).toBe(false)
+    expect(s.smartCopy.types.phone).toBe(true)
+    expect((s.smartCopy.types as Record<string, unknown>).magic).toBeUndefined()
   })
 })
 

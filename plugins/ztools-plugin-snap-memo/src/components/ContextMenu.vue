@@ -1,19 +1,23 @@
 <script setup lang="ts">
 /**
  * 条目右键菜单：跟随右键位置弹出，自动避开视口边缘。
- * 常规条目：复制 / 编辑 / 置顶(取消置顶) / 创建副本 / 删除，敏感条目附显示/隐藏敏感内容。
+ * 常规条目：复制 / 编辑 / 置顶(取消置顶) / 创建副本 / 删除，敏感条目附显示/隐藏敏感内容；
+ * 智能复制命中片段（smartMatch）：复制 / 忽略这条 / 此类型不再识别。
  * 键盘可用：打开后聚焦第一项，↑↓ 移动、回车执行（Menu / ⇧+F10 可从选中条目唤起）；
  * 点击外部、滚轮或 Esc 关闭（Esc 由 App 全局路由处理）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
+import { SMART_COPY_TYPE_LABEL_KEY } from '../core/smartCopy/types'
+import type { SmartMatch } from '../core/smartCopy/types'
 import Icon from './Icon.vue'
 import { t } from '../i18n/zh-CN'
 
 const props = defineProps<{ store: AppStore }>()
 
 /** 菜单可用图标（与 Icon.vue 内置名称对应；.vue 模块 shim 无命名导出，故本地声明）。 */
-type MenuIcon = 'copy' | 'edit' | 'pin' | 'copy-plus' | 'trash' | 'eye' | 'eye-off'
+type MenuIcon = 'copy' | 'edit' | 'pin' | 'copy-plus' | 'trash' | 'eye' | 'eye-off' | 'close' | 'ban'
 
 interface MenuItem {
   key: string
@@ -27,13 +31,45 @@ const cm = computed(() => props.store.state.contextMenu)
 
 const memo = computed(() => {
   const target = cm.value
-  if (!target) return null
+  if (!target?.memoId) return null
   return props.store.state.memos.find((m) => m.id === target.memoId) ?? null
 })
 
 const revealed = computed(() => (memo.value ? props.store.state.revealSensitive.has(memo.value.id) : false))
 
+/** 智能命中片段复制：与下划线点击复制同一提示路径。 */
+async function copySmartMatch(match: SmartMatch): Promise<void> {
+  const ok = await platform.copyText(match.text)
+  props.store.actions.toast(
+    ok ? t('smartCopy.copied', { type: t(SMART_COPY_TYPE_LABEL_KEY[match.type]) }) : t('toasts.pasteFailed'),
+    { kind: ok ? 'success' : 'error', duration: 1400 }
+  )
+}
+
 const items = computed<MenuItem[]>(() => {
+  const match = cm.value?.smartMatch
+  if (match) {
+    return [
+      {
+        key: 'sm-copy',
+        label: t('smartCopy.menuCopy', { type: t(SMART_COPY_TYPE_LABEL_KEY[match.type]) }),
+        icon: 'copy',
+        run: () => void copySmartMatch(match)
+      },
+      {
+        key: 'sm-ignore',
+        label: t('smartCopy.ignoreThis'),
+        icon: 'close',
+        run: () => props.store.actions.ignoreSmartMatch(match.text)
+      },
+      {
+        key: 'sm-disable',
+        label: t('smartCopy.disableType'),
+        icon: 'ban',
+        run: () => props.store.actions.toggleSmartCopyType(match.type, false)
+      }
+    ]
+  }
   const m = memo.value
   if (!m) return []
   const list: MenuItem[] = [
@@ -124,7 +160,7 @@ onBeforeUnmount(() => {
 <template>
   <Transition name="scale">
     <div
-      v-if="cm && memo && items.length"
+      v-if="cm && items.length"
       ref="rootRef"
       class="ctx-menu"
       :style="{ left: `${pos.x}px`, top: `${pos.y}px` }"

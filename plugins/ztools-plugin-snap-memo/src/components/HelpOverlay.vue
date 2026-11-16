@@ -6,6 +6,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
+import Icon from './Icon.vue'
 import { t } from '../i18n/zh-CN'
 
 const props = defineProps<{ store: AppStore }>()
@@ -46,7 +47,9 @@ const sections = computed(() => {
         { keys: sub(t('help.rowEdit')), desc: t('help.rowEditDesc') },
         { keys: sub(t('help.rowCopy')), desc: t('help.rowCopyDesc') },
         { keys: sub(t('help.rowPin')), desc: t('help.rowPinDesc') },
-        { keys: sub(t('help.rowSave')), desc: t('help.rowSaveDesc') }
+        { keys: sub(t('help.rowSave')), desc: t('help.rowSaveDesc') },
+        { keys: sub(t('help.rowImagePaste')), desc: t('help.rowImagePasteDesc') },
+        { keys: sub(t('help.rowIndent')), desc: t('help.rowIndentDesc') }
       ] as HelpRow[],
       showKeysAsKbd: true
     },
@@ -121,18 +124,21 @@ function onMaskKeydown(e: KeyboardEvent): void {
         <header class="help-head">
           <span>{{ t('help.title') }}</span>
           <button class="sm-icon-btn" :aria-label="t('help.close')" @click="store.actions.toggleHelp(false)">
-            ✕
+            <Icon name="close" />
           </button>
         </header>
         <div ref="bodyRef" class="help-body" tabindex="-1">
           <section v-for="group in sections" :key="group.title" class="help-section">
             <h4>{{ group.title }}</h4>
             <div v-for="row in group.rows" :key="row.keys" class="help-row">
-              <span class="help-keys">{{ row.keys }}</span>
+              <span class="help-keys"><span class="help-key">{{ row.keys }}</span></span>
               <span class="help-desc">{{ row.desc }}</span>
             </div>
           </section>
-          <p class="help-tip">{{ t('help.triggerWordHint') }}</p>
+          <div class="help-tips">
+            <p>{{ t('help.searchHint') }}</p>
+            <p>{{ t('help.triggerWordHint') }}</p>
+          </div>
         </div>
       </div>
     </div>
@@ -151,22 +157,23 @@ function onMaskKeydown(e: KeyboardEvent): void {
 }
 
 .help {
-  width: 440px;
+  width: 460px;
   max-height: 82vh;
   background: var(--sm-surface);
   border: 1px solid var(--sm-border);
   border-radius: var(--sm-radius-l);
   box-shadow: var(--sm-shadow-2);
-  padding: 14px 18px;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .help-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   font-size: var(--sm-font-l);
   font-weight: 600;
 }
@@ -175,12 +182,12 @@ function onMaskKeydown(e: KeyboardEvent): void {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   outline: none;
 }
 
 .help-section h4 {
-  font-size: var(--sm-font-s);
+  font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
   font-weight: 600;
   margin-bottom: 4px;
@@ -188,28 +195,49 @@ function onMaskKeydown(e: KeyboardEvent): void {
 
 .help-row {
   display: flex;
-  gap: 12px;
-  padding: 3px 0;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 0;
   font-size: var(--sm-font-s);
 }
 
+/* 键名用键帽形状呈现，和底栏、列表编号、保存按钮保持同一语言 */
 .help-keys {
   flex: none;
-  width: 128px;
+  width: 144px;
+}
+
+.help-key {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0 6px;
+  border: 1px solid var(--sm-border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--sm-surface-2);
   color: var(--sm-text-2);
   font-family: var(--sm-font-mono);
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .help-desc {
   color: var(--sm-text);
 }
 
-.help-tip {
-  font-size: 11px;
-  color: var(--sm-text-3);
+.help-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   border-top: 1px dashed var(--sm-border);
-  padding-top: 8px;
+  padding-top: 10px;
+  font-size: var(--sm-font-xs);
+  color: var(--sm-text-3);
   line-height: 1.6;
 }
 </style>

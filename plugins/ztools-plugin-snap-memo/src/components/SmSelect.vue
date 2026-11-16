@@ -488,7 +488,7 @@ onBeforeUnmount(() => {
 }
 
 .select-option.selected {
-  color: var(--sm-accent);
+  color: var(--sm-accent-text);
   font-weight: 600;
 }
 

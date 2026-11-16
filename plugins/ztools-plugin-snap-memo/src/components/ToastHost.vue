@@ -50,7 +50,7 @@ function dismiss(id: number): void {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 12px;
+  padding: 8px 12px;
   border-radius: var(--sm-radius-m);
   background: var(--sm-surface);
   border: 1px solid var(--sm-border);
@@ -60,18 +60,19 @@ function dismiss(id: number): void {
   max-width: 460px;
 }
 
+/* 语义色只留一条 2px 左侧标记，不把整圈边框染成彩色 */
 .toast.success {
-  border-color: color-mix(in srgb, var(--sm-success) 45%, var(--sm-border));
+  box-shadow: inset 2px 0 0 var(--sm-success), var(--sm-shadow-2);
 }
 
 .toast.error {
-  border-color: color-mix(in srgb, var(--sm-danger) 45%, var(--sm-border));
+  box-shadow: inset 2px 0 0 var(--sm-danger), var(--sm-shadow-2);
 }
 
 .toast-action {
   border: none;
   background: none;
-  color: var(--sm-accent);
+  color: var(--sm-accent-text);
   font-weight: 600;
   cursor: pointer;
   padding: 2px 4px;

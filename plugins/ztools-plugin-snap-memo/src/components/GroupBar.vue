@@ -79,102 +79,119 @@ function toggleGridView(): void {
 </script>
 
 <template>
-  <div ref="barRef" class="group-bar" :class="{ 'at-start': scrollState.start, 'at-end': scrollState.end }" role="tablist" :aria-label="t('groups.manageA11y')" @scroll.passive="onScroll" @wheel="onWheel">
-    <button
-      class="sm-chip"
-      :class="{ active: store.state.filter === 'all' }"
-      role="tab"
-      :aria-selected="store.state.filter === 'all'"
-      @click="select('all')"
+  <div class="group-bar">
+    <!-- 分组筛选：独立横向滚动，两端渐隐提示还有更多；右侧动作区固定不被挤出视口 -->
+    <div
+      ref="barRef"
+      class="chips"
+      :class="{ 'at-start': scrollState.start, 'at-end': scrollState.end }"
+      role="tablist"
+      :aria-label="t('groups.manageA11y')"
+      @scroll.passive="onScroll"
+      @wheel="onWheel"
     >
-      {{ t('groupAll') }}
-      <span class="count">{{ counts.all }}</span>
-    </button>
-    <button
-      class="sm-chip"
-      :class="{ active: store.state.filter === 'pinned' }"
-      role="tab"
-      :aria-selected="store.state.filter === 'pinned'"
-      @click="select('pinned')"
-    >
-      <Icon name="pin" :size="11" />
-      {{ t('groupPinned') }}
-    </button>
-    <button
-      class="sm-chip"
-      :class="{ active: store.state.filter === 'recent' }"
-      role="tab"
-      :aria-selected="store.state.filter === 'recent'"
-      @click="select('recent')"
-    >
-      <Icon name="clock" :size="11" />
-      {{ t('groupRecent') }}
-    </button>
-    <button
-      class="sm-chip"
-      :class="{ active: store.state.filter === 'images' }"
-      role="tab"
-      :aria-selected="store.state.filter === 'images'"
-      @click="select('images')"
-    >
-      <Icon name="image" :size="11" />
-      {{ t('groupImages') }}
-      <span class="count">{{ counts.images }}</span>
-    </button>
-    <button
-      v-for="g in store.state.groups"
-      :key="g.id"
-      class="sm-chip"
-      :class="{ active: store.state.filter === `group:${g.id}` }"
-      role="tab"
-      :aria-selected="store.state.filter === `group:${g.id}`"
-      @click="select(`group:${g.id}`)"
-    >
-      <span class="dot" :style="{ background: g.color ?? 'var(--sm-text-3)' }" />
-      {{ g.name }}
-      <span class="count">{{ counts.groups.get(g.id) ?? 0 }}</span>
-    </button>
-    <span class="spacer" />
-    <button
-      class="sm-icon-btn"
-      :class="{ active: store.state.batchMode }"
-      :title="store.state.batchMode ? t('batch.exit') : t('batch.enter')"
-      @click="store.actions.toggleBatchMode()"
-    >
-      <Icon name="layers" :size="13" />
-    </button>
-    <button
-      class="sm-icon-btn"
-      :class="{ active: store.state.settings.listMode === 'full' }"
-      :title="store.state.settings.listMode === 'full' ? t('listModeFullTitle') : t('listModeBriefTitle')"
-      @click="toggleListMode"
-    >
-      <Icon :name="store.state.settings.listMode === 'full' ? 'article' : 'rows'" />
-    </button>
-    <button
-      v-if="store.state.filter === 'images'"
-      class="sm-icon-btn"
-      :class="{ active: store.state.settings.imageGridView }"
-      :title="store.state.settings.imageGridView ? t('image.gridOff') : t('image.gridOn')"
-      @click="toggleGridView"
-    >
-      <Icon name="grid" :size="13" />
-    </button>
-    <button class="sm-icon-btn" :title="t('help.title')" @click="store.actions.toggleHelp(true)">
-      <span class="help-mark">?</span>
-    </button>
-    <button class="sm-icon-btn" :title="t('newMemo')" @click="store.actions.openEditor({ mode: 'new' })">
-      <Icon name="plus" />
-    </button>
-    <button class="sm-icon-btn" :title="t('dataPage.title')" @click="store.actions.switchView('data')">
-      <Icon name="download" :size="13" />
-    </button>
-    <button class="sm-icon-btn" :title="t('settings')" @click="store.actions.switchView('settings')">
-      <Icon name="settings" />
-    </button>
-    <button class="sm-icon-btn" :title="t('groups.manage')" @click="toggleManage(true)">
-      <Icon name="folder" />
-    </button>
+      <button
+        class="sm-chip"
+        :class="{ active: store.state.filter === 'all' }"
+        role="tab"
+        :aria-selected="store.state.filter === 'all'"
+        @click="select('all')"
+      >
+        {{ t('groupAll') }}
+        <span class="count">{{ counts.all }}</span>
+      </button>
+      <button
+        class="sm-chip"
+        :class="{ active: store.state.filter === 'pinned' }"
+        role="tab"
+        :aria-selected="store.state.filter === 'pinned'"
+        @click="select('pinned')"
+      >
+        <Icon name="pin" :size="11" />
+        {{ t('groupPinned') }}
+      </button>
+      <button
+        class="sm-chip"
+        :class="{ active: store.state.filter === 'recent' }"
+        role="tab"
+        :aria-selected="store.state.filter === 'recent'"
+        @click="select('recent')"
+      >
+        <Icon name="clock" :size="11" />
+        {{ t('groupRecent') }}
+      </button>
+      <button
+        class="sm-chip"
+        :class="{ active: store.state.filter === 'images' }"
+        role="tab"
+        :aria-selected="store.state.filter === 'images'"
+        @click="select('images')"
+      >
+        <Icon name="image" :size="11" />
+        {{ t('groupImages') }}
+        <span class="count">{{ counts.images }}</span>
+      </button>
+      <button
+        v-for="g in store.state.groups"
+        :key="g.id"
+        class="sm-chip"
+        :class="{ active: store.state.filter === `group:${g.id}` }"
+        role="tab"
+        :aria-selected="store.state.filter === `group:${g.id}`"
+        @click="select(`group:${g.id}`)"
+      >
+        <span class="dot" :style="{ background: g.color ?? 'var(--sm-text-3)' }" />
+        {{ g.name }}
+        <span class="count">{{ counts.groups.get(g.id) ?? 0 }}</span>
+      </button>
+    </div>
+
+    <div class="actions">
+      <button
+        class="sm-icon-btn"
+        :class="{ active: store.state.batchMode }"
+        :title="store.state.batchMode ? t('batch.exit') : t('batch.enter')"
+        :aria-label="store.state.batchMode ? t('batch.exit') : t('batch.enter')"
+        @click="store.actions.toggleBatchMode()"
+      >
+        <Icon name="check-square" :size="15" />
+      </button>
+      <button
+        class="sm-icon-btn"
+        :class="{ active: store.state.settings.listMode === 'full' }"
+        :title="store.state.settings.listMode === 'full' ? t('listModeFullTitle') : t('listModeBriefTitle')"
+        :aria-label="store.state.settings.listMode === 'full' ? t('listModeFullTitle') : t('listModeBriefTitle')"
+        @click="toggleListMode"
+      >
+        <Icon :name="store.state.settings.listMode === 'full' ? 'article' : 'rows'" />
+      </button>
+      <button
+        v-if="store.state.filter === 'images'"
+        class="sm-icon-btn"
+        :class="{ active: store.state.settings.imageGridView }"
+        :title="store.state.settings.imageGridView ? t('image.gridOff') : t('image.gridOn')"
+        :aria-label="store.state.settings.imageGridView ? t('image.gridOff') : t('image.gridOn')"
+        @click="toggleGridView"
+      >
+        <Icon name="grid" :size="15" />
+      </button>
+      <span class="divider" aria-hidden="true" />
+      <button class="sm-icon-btn new-btn" :title="t('newMemo')" :aria-label="t('newMemo')" @click="store.actions.openEditor({ mode: 'new' })">
+        <Icon name="plus" />
+      </button>
+      <button class="sm-icon-btn" :title="t('help.title')" :aria-label="t('help.title')" @click="store.actions.toggleHelp(true)">
+        <Icon name="keyboard" :size="15" />
+      </button>
+      <button class="sm-icon-btn" :title="t('dataPage.title')" :aria-label="t('dataPage.title')" @click="store.actions.switchView('data')">
+        <Icon name="transfer" :size="15" />
+      </button>
+      <button class="sm-icon-btn" :title="t('settings')" :aria-label="t('settings')" @click="store.actions.switchView('settings')">
+        <Icon name="settings" />
+      </button>
+      <button class="sm-icon-btn" :title="t('groups.manage')" :aria-label="t('groups.manage')" @click="toggleManage(true)">
+        <Icon name="folder" />
+      </button>
+    </div>
   </div>
   <!-- 分组管理弹窗：挂载点驱动开合过渡（遮罩淡入淡出 + 弹窗缩放入场） -->
   <Transition name="pop">
@@ -186,34 +203,71 @@ function toggleGridView(): void {
 .group-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  overflow-x: auto;
+  gap: 8px;
+  padding: 8px 12px;
   flex: none;
+  min-width: 0;
+}
+
+/* 筛选区：横向滚动 + 两端渐隐；滚动条隐藏 */
+.chips {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
   scrollbar-width: none;
-  --edge-fade: 18px;
+  --edge-fade: 16px;
   mask-image: linear-gradient(to right, transparent 0, #000 var(--edge-fade), #000 calc(100% - var(--edge-fade)), transparent 100%);
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--edge-fade), #000 calc(100% - var(--edge-fade)), transparent 100%);
 }
 
 /* 两端都滚到头时去掉渐隐（避免常态下两端发虚） */
-.group-bar.at-start.at-end {
+.chips.at-start {
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - var(--edge-fade)), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - var(--edge-fade)), transparent 100%);
+}
+
+.chips.at-end {
+  mask-image: linear-gradient(to right, transparent 0, #000 var(--edge-fade), #000 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--edge-fade), #000 100%);
+}
+
+.chips.at-start.at-end {
   mask-image: none;
   -webkit-mask-image: none;
 }
 
-.group-bar::-webkit-scrollbar {
+.chips::-webkit-scrollbar {
   display: none;
 }
 
-.spacer {
-  flex: 1;
-  min-width: 8px;
+/* 动作区：固定在右侧，与筛选区用发丝线分开 */
+.actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 8px;
+  border-left: 1px solid var(--sm-border);
 }
 
-.help-mark {
-  font-size: 13px;
-  font-weight: 700;
-  line-height: 1;
+.divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--sm-border);
+}
+
+/* 新建：ink 实心按钮，是这一行唯一的主操作；深色主题下自然反转为浅底深字 */
+.new-btn {
+  background: var(--sm-text);
+  color: var(--sm-bg);
+}
+
+.new-btn:hover {
+  background: color-mix(in srgb, var(--sm-text) 86%, var(--sm-bg));
+  color: var(--sm-bg);
 }
 </style>

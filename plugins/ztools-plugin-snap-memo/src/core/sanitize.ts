@@ -11,9 +11,11 @@ import {
   type Group,
   type Memo,
   type MemoImage,
-  type Settings
+  type Settings,
+  type SmartCopySettings
 } from './types'
 import { MAX_MEMO_IMAGES, isImageOnlyContent, parseImageTokens } from './inlineImage'
+import { SMART_COPY_TYPES } from './smartCopy/types'
 
 /** UTF-8 字节数（与编辑器侧 new Blob().size 口径一致，避免中文内容绕过上限）。 */
 function utf8Bytes(text: string): number {
@@ -163,6 +165,7 @@ export function sanitizeGroup(raw: unknown): Group | null {
 
 /**
  * 归一化设置：任何坏字段回退默认值，永不返回 null（设置坏了也要能用）。
+ * smartCopy 为嵌套对象：整体缺失/坏形回退默认；逐类型补全缺省键（旧版本设置无此字段时自动落默认）。
  */
 export function sanitizeSettings(raw: unknown): Settings {
   const base = { ...DEFAULT_SETTINGS }
@@ -183,11 +186,31 @@ export function sanitizeSettings(raw: unknown): Settings {
     listMode: listMode === 'full' ? 'full' : listMode === 'brief' ? 'brief' : base.listMode,
     themeMode:
       themeMode === 'light' || themeMode === 'dark' || themeMode === 'system' ? themeMode : base.themeMode,
-    showPreviewPane: asBool(r.showPreviewPane, base.showPreviewPane),
     restoreClipboard: asBool(r.restoreClipboard, base.restoreClipboard),
     recordUsage: asBool(r.recordUsage, base.recordUsage),
     imageOcrEnabled: asBool(r.imageOcrEnabled, base.imageOcrEnabled),
-    imageGridView: asBool(r.imageGridView, base.imageGridView)
+    imageGridView: asBool(r.imageGridView, base.imageGridView),
+    smartCopy: sanitizeSmartCopy(r.smartCopy)
+  }
+}
+
+/**
+ * 归一化智能复制子设置：非对象回退默认；布尔字段逐个容错；
+ * 类型开关按白名单键收敛，缺省键补 true（默认开启）。
+ */
+function sanitizeSmartCopy(raw: unknown): SmartCopySettings {
+  const base = DEFAULT_SETTINGS.smartCopy
+  if (!raw || typeof raw !== 'object') return { ...base, types: { ...base.types } }
+  const r = raw as Record<string, unknown>
+  const types = { ...base.types }
+  for (const key of SMART_COPY_TYPES) {
+    const v = (r.types as Record<string, unknown> | undefined)?.[key]
+    if (typeof v === 'boolean') types[key] = v
+  }
+  return {
+    enabled: asBool(r.enabled, base.enabled),
+    types,
+    llmEnabled: asBool(r.llmEnabled, base.llmEnabled)
   }
 }
 

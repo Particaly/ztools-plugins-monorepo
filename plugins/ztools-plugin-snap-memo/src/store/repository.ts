@@ -51,6 +51,9 @@ export interface Repository {
   removeImageSlot(slotId: string): boolean
   saveGroups(groups: Group[]): boolean
   saveSettings(settings: Settings): boolean
+  /** 智能复制「忽略这条」名单（存内容的 FNV 哈希数组，不含原文）。 */
+  loadSmartIgnores(): string[]
+  saveSmartIgnores(hashes: string[]): boolean
   saveBackup(memos: Memo[], groups: Group[]): boolean
   loadBackup(): BackupData | null
   getDraft<T = unknown>(): T | null
@@ -197,6 +200,15 @@ export function createRepository(platformApi: PlatformApi): Repository {
     },
     saveSettings(settings) {
       return db.putDoc(DOC_PREFIX.settings, { ...settings, schemaVersion: CURRENT_SCHEMA_VERSION })
+    },
+    loadSmartIgnores() {
+      const doc = db.getDoc<{ hashes?: unknown }>(DOC_PREFIX.smartIgnores)
+      const hashes = doc?.value?.hashes
+      if (!Array.isArray(hashes)) return []
+      return hashes.filter((h): h is string => typeof h === 'string')
+    },
+    saveSmartIgnores(hashes) {
+      return db.putDoc(DOC_PREFIX.smartIgnores, { hashes, schemaVersion: CURRENT_SCHEMA_VERSION })
     },
     saveBackup(memos, groups) {
       const truncated = memos.length > BACKUP_MAX_MEMOS

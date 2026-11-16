@@ -38,7 +38,7 @@ watch(
           <button
             ref="okRef"
             class="sm-btn"
-            :class="{ danger: store.state.confirm.danger }"
+            :class="store.state.confirm.danger ? 'danger' : 'primary'"
             @click="store.actions.resolveConfirm(true)"
           >
             {{ t('confirm.ok') }}
@@ -66,7 +66,7 @@ watch(
   border: 1px solid var(--sm-border);
   border-radius: var(--sm-radius-l);
   box-shadow: var(--sm-shadow-2);
-  padding: 16px 18px;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;

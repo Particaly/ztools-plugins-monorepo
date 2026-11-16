@@ -57,8 +57,8 @@ const hints = computed<Hint[]>(() => {
 .hint-bar {
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 5px 12px;
+  gap: 12px;
+  padding: 6px 12px;
   border-top: 1px solid var(--sm-border);
   background: var(--sm-surface);
   color: var(--sm-text-3);
@@ -82,7 +82,7 @@ const hints = computed<Hint[]>(() => {
 }
 
 .hint-label {
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
 }
 
 @media (max-width: 659px) {

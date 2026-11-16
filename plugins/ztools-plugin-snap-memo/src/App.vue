@@ -8,7 +8,6 @@ import { platform } from './platform'
 import { createAppStore } from './store/appStore'
 import GroupBar from './components/GroupBar.vue'
 import MemoList from './components/MemoList.vue'
-import PreviewPane from './components/PreviewPane.vue'
 import SearchFallback from './components/SearchFallback.vue'
 import ToastHost from './components/ToastHost.vue'
 import HintBar from './components/HintBar.vue'
@@ -141,8 +140,8 @@ function isInteractiveTarget(e: KeyboardEvent): boolean {
 
 /**
  * 焦点在键盘可达的可激活控件（按钮/输入/链接/tabindex≥0 的控件）上时，
- * Enter/Space/方向键等列表快捷键放行原生行为：否则 Tab 导航到按钮后按回车会误触发粘贴、
- * 空格会误开预览面板。列表行的 tabindex="-1" 是程序化聚焦标记（点击行后仍要回车粘贴），不计入。
+ * Enter/Space/方向键等列表快捷键放行原生行为：否则 Tab 导航到按钮后按回车会误触发粘贴。
+ * 列表行的 tabindex="-1" 是程序化聚焦标记（点击行后仍要回车粘贴），不计入。
  */
 function isActivatableTarget(e: KeyboardEvent): boolean {
   const el = e.target as HTMLElement | null
@@ -189,19 +188,6 @@ function onGlobalKeydown(e: KeyboardEvent): void {
     } else if (key === 'ArrowRight') {
       e.preventDefault()
       store.actions.stepLightbox(1)
-    }
-    return
-  }
-
-  // 预览面板行内编辑态：Mod+Enter（或失焦）自动保存；Esc 放弃修改退回预览；
-  // 其余按键不拦截（正文自由输入），也屏蔽列表快捷键（回车粘贴/方向键选择/Del 删除等）
-  if (store.state.previewEdit) {
-    if (mod && key === 'Enter') {
-      e.preventDefault()
-      store.actions.commitPreviewEdit()
-    } else if (key === 'Escape') {
-      e.preventDefault()
-      store.actions.cancelPreviewEdit()
     }
     return
   }
@@ -358,25 +344,19 @@ function onGlobalKeydown(e: KeyboardEvent): void {
         e.preventDefault()
         store.actions.setQuery('')
         subInput.value?.setValue('')
-      } else if (store.state.previewMode === 'split' && store.computed.selectedMemo.value) {
-        // 预览面板展开中：先收起面板，再按一次 Esc 才退出插件
-        e.preventDefault()
-        store.actions.collapsePreviewPane()
       } else {
-        // 无搜索词且面板已收起：交给宿主分步退出；浏览器开发态自行退出
+        // 无搜索词：交给宿主分步退出；浏览器开发态自行退出
         platform.outPlugin()
       }
       return
     case ' ':
-      // Space = 鼠标单击选中条目的键盘等价（展开/收起 + 拉出收起的预览面板）；多选模式下为切换多选。
+      // Space = 多选模式下切换当前条目选中（普通模式下选中已随方向键/单击跟随，无需额外动作）。
       // 焦点须在页面上（输入框内由 isTypingTarget 拦下；宿主子输入框不转发 Space）
       if (!isTypingTarget(e)) {
         e.preventDefault()
         if (store.state.batchMode) {
           const id = store.state.selectionId
           if (id) store.actions.toggleBatchSelection(id)
-        } else {
-          store.actions.activateSelection()
         }
       }
       return
@@ -429,11 +409,6 @@ function onGlobalKeydown(e: KeyboardEvent): void {
         if (memo) store.actions.editMemo(memo.id)
         return
       }
-      case 'p':
-      case 'i':
-        e.preventDefault()
-        store.actions.togglePreviewPane()
-        return
       case 'd': {
         // ZTools 宿主占用 Cmd+D（分离窗口）；浏览器开发态别名，宿主内主绑定 Mod+Shift+D
         e.preventDefault()
@@ -520,17 +495,6 @@ function focusSearch(): void {
         <GroupBar :store="store" @focus-search="focusSearch" />
         <div class="list-wrap">
           <MemoList :store="store" />
-          <!--
-            预览面板显隐：面板头部 ► 收起；收起后无常驻拉出按钮，
-            单击列表条目重新展开（宽度生长动画），Space / ⌘/Ctrl+P 亦可切换。
-          -->
-          <!-- 预览面板：贴边宽度生长展开 / 收起（pane 预设）；无选中条目时本来就无 DOM，条件等价 -->
-          <Transition name="pane">
-            <PreviewPane
-              v-if="store.state.previewMode !== 'hidden' && store.computed.selectedMemo.value"
-              :store="store"
-            />
-          </Transition>
         </div>
         <BatchBar :store="store" />
       </div>
@@ -569,8 +533,8 @@ function focusSearch(): void {
 .list-wrap {
   flex: 1;
   display: flex;
+  flex-direction: column;
   min-height: 0;
-  position: relative;
 }
 </style>
 

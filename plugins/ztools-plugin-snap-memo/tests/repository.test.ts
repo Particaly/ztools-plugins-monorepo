@@ -27,6 +27,7 @@ function fakePlatform(): PlatformApi {
     openImageExternal: async () => ({ ok: true }),
     openImageFloat: async () => ({ ok: true }),
     ocr: null,
+    ai: null,
     fonts: null,
     hostData: null,
     db: {

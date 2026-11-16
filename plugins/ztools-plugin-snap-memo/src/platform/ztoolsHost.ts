@@ -3,6 +3,7 @@
  * 任一 API 缺失时按 docs/PLAN.md 的降级方案收敛，绝不抛到 UI 层。
  */
 import type {
+  AiChatMessage,
   DynamicFeatureInput,
   FontFileRequest,
   FontFileResult,
@@ -798,6 +799,28 @@ export function createZtoolsPlatform(): PlatformApi {
         async recognize(dataUrl: string): Promise<string | null> {
           const result = await safeAsync(() => ocrFn(dataUrl), null)
           return extractOcrText(result)
+        }
+      }
+    },
+    get ai() {
+      const api = z()
+      // AI 能力 = 宿主 ztools.ai 非流式调用（走用户在宿主中配置的默认模型）
+      const aiFn = api?.ai
+      if (typeof aiFn !== 'function') return null
+      return {
+        async chat(messages: AiChatMessage[], opts?: { timeoutMs?: number }): Promise<string | null> {
+          const timeoutMs = opts?.timeoutMs ?? 8000
+          const result = aiFn({ messages: messages.map((m) => ({ role: m.role, content: m.content })) })
+          // 超时竞速：到时 abort 调用；await 的拒绝（含 abort 引发）统一收敛为 null
+          const timer = setTimeout(() => safe(() => result.abort(), undefined), timeoutMs)
+          try {
+            const reply = await result
+            return typeof reply?.content === 'string' && reply.content ? reply.content : null
+          } catch {
+            return null
+          } finally {
+            clearTimeout(timer)
+          }
         }
       }
     },

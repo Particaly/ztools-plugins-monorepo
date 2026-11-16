@@ -157,7 +157,7 @@ function deleteGroup(mode: 'keep' | 'delete'): void {
   border: 1px solid var(--sm-border);
   border-radius: var(--sm-radius-l);
   box-shadow: var(--sm-shadow-2);
-  padding: 14px 16px;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -234,7 +234,7 @@ function deleteGroup(mode: 'keep' | 'delete'): void {
 }
 
 .count {
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
   width: 44px;
   text-align: right;

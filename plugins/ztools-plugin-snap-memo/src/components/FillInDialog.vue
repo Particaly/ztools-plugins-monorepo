@@ -104,7 +104,7 @@ function cancel(): void {
 }
 
 .hint {
-  font-size: 11px;
+  font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
   font-weight: 400;
 }

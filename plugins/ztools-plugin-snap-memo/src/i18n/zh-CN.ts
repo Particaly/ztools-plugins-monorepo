@@ -3,8 +3,8 @@
  */
 export const zhCN = {
   appName: '速贴备忘',
-  searchPlaceholder: '搜索备忘：标题 / 内容 / 标签 / 拼音，支持 #标签 @分组 "精确" -排除',
-  searchPlaceholderFallback: '搜索备忘（标题 / 内容 / 标签 / 拼音）',
+  searchPlaceholder: '搜索备忘',
+  searchPlaceholderFallback: '搜索备忘',
   groupAll: '全部',
   groupPinned: '置顶',
   groupRecent: '最近',
@@ -81,9 +81,12 @@ export const zhCN = {
     badgeNew: '新建',
     badgeEdit: '编辑',
     content: '内容（支持占位符）',
-    contentMixed: '内容（文字与图片混排，支持占位符）',
+    contentMixed: '内容，支持占位符与图片',
     insertImage: '插入图片',
-    imageHint: 'Ctrl/⌘+V 粘贴图片或拖入图片文件，即在光标处插入行内图片（退格删除）；纯图条目回车粘贴图片本体，图文混排条目回车粘贴文字；Ctrl/⌘+Tab 缩进两个空格',
+    imageHintPaste: '粘贴图片',
+    imageHintDrop: '拖入插入',
+    imageHintIndent: '缩进',
+    monoMode: '等宽模式',
     group: '分组（输入可筛选或新建）',
     tags: '标签（可选，回车添加）',
     tagsPlaceholder: '输入后回车添加',
@@ -108,6 +111,9 @@ export const zhCN = {
   },
   settingsPage: {
     title: '设置',
+    sectionAppearance: '外观',
+    sectionBehavior: '行为',
+    sectionData: '数据与识别',
     theme: '主题',
     themeSystem: '跟随系统',
     themeLight: '亮色',
@@ -126,9 +132,7 @@ export const zhCN = {
     listMode: '条目展示模式',
     listModeBrief: '简洁（两行摘要）',
     listModeFull: '完整（平铺内容）',
-    listModeHint: '也可在列表右上角按钮切换；条目右上角箭头可单独展开/收起',
-    showPreviewPane: '启用预览面板',
-    showPreviewPaneHint: '关闭后彻底停用：Space / ⌘/Ctrl+P / 单击条目均不再展开面板',
+    listModeHint: '也可在列表右上角按钮切换；完整模式直接在条目内平铺全部内容',
     restoreClipboard: '粘贴后恢复原剪贴板',
     restoreClipboardHint: '粘贴完成约 0.5 秒后写回原内容（原剪贴板为图片时一并恢复）',
     recordUsage: '记录使用情况',
@@ -179,7 +183,6 @@ export const zhCN = {
     shiftEnter: '复制',
     nav: '选择',
     groups: '切换分组',
-    preview: '预览',
     new: '新建',
     edit: '编辑',
     pin: '置顶',
@@ -188,23 +191,6 @@ export const zhCN = {
     batch: '多选',
     help: '快捷键',
     close: '返回'
-  },
-  preview: {
-    untitled: '（无标题）',
-    updatedAt: '最后编辑',
-    createdAt: '创建于',
-    keywordLabel: '触发词：{keyword}',
-    sensitiveMasked: '••••••••••••（点击上方眼睛图标显示）',
-    imageSizeHint: '点击图片切换大小；悬浮右下角可全屏或用系统看图软件打开',
-    collapse: '收起预览面板',
-    focusEditHint: '点击编辑，点面板外自动保存',
-    autoSaveHint: '编辑中：点击面板外 / {mod}+↵ 保存并退出，Esc 放弃修改',
-    ocrSection: '识别文字',
-    ocrRun: '识别文字',
-    ocrRerun: '重新识别',
-    ocrRunning: '识别中…',
-    ocrDisabledHint: '在设置中开启「图片文字识别」后，可识别图中文字并通过搜索找到该图片',
-    a11yPanel: '快捷编辑面板'
   },
   menu: {
     copy: '复制',
@@ -217,14 +203,13 @@ export const zhCN = {
     mask: '隐藏敏感内容'
   },
   item: {
-    expand: '展开',
-    collapse: '收起',
     sensitiveMask: '•••••••（敏感内容已遮罩）',
     emptyContent: '（空）',
     keywordChip: '触发词 {keyword}',
     dragHandle: '拖拽排序',
     imageMissing: '图片已丢失',
-    imageCount: '{count} 张'
+    imageCount: '{count} 张',
+    useCount: '使用 {count} 次'
   },
   mixedEditor: {
     imageHint: '行内图片：退格删除，点击选中'
@@ -288,7 +273,7 @@ export const zhCN = {
     rowTab: 'Tab / ⇧+Tab',
     rowTabDesc: '切换分组',
     rowSpace: 'Space',
-    rowSpaceDesc: '展开 / 收起选中条目（等同单击，并拉出预览面板）',
+    rowSpaceDesc: '多选模式下切换选中条目',
     rowDelete: 'Delete / Backspace',
     rowDeleteDesc: '删除选中（5 秒内可撤销）',
     rowAltArrow: 'Alt+↑ / Alt+↓',
@@ -303,6 +288,10 @@ export const zhCN = {
     rowPinDesc: '置顶 / 取消置顶',
     rowSave: '{mod}+回车',
     rowSaveDesc: '编辑器内保存',
+    rowImagePaste: '{mod}+V',
+    rowImagePasteDesc: '正文粘贴 / 拖入图片，插入行内图',
+    rowIndent: '{mod}+Tab',
+    rowIndentDesc: '正文缩进两个空格',
     rowUndo: '{mod}+Z',
     rowUndoDesc: '撤销上一步（删除等可撤销操作）',
     rowBatch: '{mod}+A',
@@ -317,7 +306,8 @@ export const zhCN = {
     rowMenuDesc: '打开选中条目的右键菜单',
     rowEsc: 'Esc',
     rowEscDesc: '逐层返回 / 退出插件',
-    triggerWordHint: '触发词：给备忘设置触发词（如 addr）后，在 ZTools 主搜索栏输入并回车，免开界面直接粘贴'
+    triggerWordHint: '触发词：给备忘设置触发词（如 addr）后，在 ZTools 主搜索栏输入并回车，免开界面直接粘贴',
+    searchHint: '搜索支持：#标签 · @分组 · "精确短语" · -排除词 · 拼音全拼与首字母'
   },
   image: {
     toggleSize: '点击切换大小',
@@ -332,11 +322,39 @@ export const zhCN = {
     resetZoom: '复位缩放',
     gridOn: '切换为网格视图',
     gridOff: '切换为列表视图',
-    peekExpand: '点击展开大图'
+    peekExpand: '点击查看大图'
   },
   richText: {
     copyCode: '点击复制',
     copyImage: '点击复制图片，双击全屏查看'
+  },
+  smartCopy: {
+    section: '智能快捷复制',
+    masterHint:
+      '自动识别便签里值得一键复制的内容（仅展示层标记，不改原文；`反引号` 手动标记始终优先）',
+    llmEnabled: 'AI 辅助识别',
+    llmHint: '规则未命中的片段交给 ZTools 默认 AI 模型辅助识别（仅发送片段文本，密码/密钥类不出本地）',
+    llmUnavailable: '当前 ZTools 宿主未提供 AI 能力，无法开启',
+    type: {
+      url: '链接',
+      email: '邮箱',
+      phone: '手机号',
+      ip: 'IP 地址',
+      hostPort: '主机端口',
+      filePath: '文件路径',
+      command: '命令行',
+      token: '密钥/哈希',
+      otp: '验证码',
+      tracking: '单号',
+      keyValue: '键值对',
+      mixed: '单行串'
+    },
+    copyHint: '{type}，点击复制',
+    menuCopy: '复制{type}',
+    ignoreThis: '忽略这条（相同内容不再标记）',
+    disableType: '此类型不再识别',
+    copied: '{type}已复制',
+    ignored: '已忽略，相同内容不再标记'
   },
   a11y: {
     memoList: '备忘列表',

@@ -16,6 +16,7 @@ const ICONS: Record<IconName, string> = {
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/>',
   eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>',
   'eye-off': '<path d="M4 4l16 16M9.9 5.9A9.9 9.9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17.6 17.6 0 0 1-3 3.8M6.2 8.1A16 16 0 0 0 2.5 12S6 18.5 12 18.5a9.6 9.6 0 0 0 3.4-.6"/>',
+  ban: '<circle cx="12" cy="12" r="8.5"/><path d="M6.2 6.2l11.6 11.6"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   check: '<path d="M5 13l4 4L19 7"/>',
   folder: '<path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2.5h8A1.5 1.5 0 0 1 20.5 9v9A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18z"/>',
@@ -39,6 +40,10 @@ const ICONS: Record<IconName, string> = {
   rows: '<path d="M4 6h16M4 12h16M4 18h10"/>',
   article: '<path d="M4 6h16M4 11h16M4 16h16M4 21h9"/>',
   grid: '<rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/>',
+  keyboard: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h1M10 10h1M13 10h1M16 10h1M7 13.5h1M10 13.5h1M13 13.5h1M16 13.5h1M8.5 17h7"/>',
+  transfer: '<path d="M7 20V4M4 7l3-3 3 3M17 4v16M14 17l3 3 3-3"/>',
+  note: '<path d="M6.5 4h7L18 8.5v10A1.5 1.5 0 0 1 16.5 20h-10A1.5 1.5 0 0 1 5 18.5v-13A1.5 1.5 0 0 1 6.5 4z"/><path d="M13.5 4v4.5H18M8.5 12.5h7M8.5 16h5"/>',
+  'check-square': '<rect x="3.5" y="3.5" width="17" height="17" rx="3"/><path d="M8 12l3 3 5-6"/>',
   'chevron-left': '<path d="M15 6l-6 6 6 6"/>',
   'chevron-right': '<path d="M9 6l6 6-6 6"/>',
   panel: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M14.5 4.5v15"/>',
@@ -52,7 +57,8 @@ export type IconName =
   | 'close' | 'check' | 'folder' | 'tag' | 'settings' | 'download' | 'upload'
   | 'undo' | 'bolt' | 'grip' | 'clock' | 'layers' | 'chevron' | 'more' | 'restore' | 'shield'
   | 'image' | 'maximize' | 'external' | 'rows' | 'article' | 'grid' | 'chevron-left' | 'chevron-right'
-  | 'panel' | 'minimize' | 'copy-plus' | 'code' | 'pip'
+  | 'panel' | 'minimize' | 'copy-plus' | 'code' | 'pip' | 'keyboard' | 'transfer' | 'note' | 'check-square'
+  | 'ban'
 
 const path = computed(() => ICONS[props.name] ?? '')
 </script>

@@ -56,6 +56,7 @@ function clear(): void {
     <button v-if="store.state.query" class="sm-icon-btn" :title="t('a11y.clearSearch')" :aria-label="t('a11y.clearSearch')" @click="clear">
       <Icon name="close" :size="13" />
     </button>
+    <span v-else class="kbd search-kbd" aria-hidden="true">/</span>
   </div>
 </template>
 
@@ -64,12 +65,18 @@ function clear(): void {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 8px 10px 0;
-  padding: 0 10px;
+  margin: 12px 12px 0;
+  padding: 0 12px;
+  min-height: 36px;
   border: 1px solid var(--sm-border);
   border-radius: var(--sm-radius-m);
   background: var(--sm-surface);
   flex: none;
+  transition: border-color var(--sm-dur-fast) var(--sm-ease-out);
+}
+
+.fallback-search:focus-within {
+  border-color: var(--sm-accent);
 }
 
 .search-icon {
@@ -87,5 +94,9 @@ function clear(): void {
 
 .fallback-input:focus {
   outline: none;
+}
+
+.search-kbd {
+  flex: none;
 }
 </style>

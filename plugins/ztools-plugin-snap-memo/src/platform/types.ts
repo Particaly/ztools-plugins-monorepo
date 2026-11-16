@@ -24,6 +24,12 @@ export interface DynamicFeatureInput {
   cmds: string[]
 }
 
+/** AI 对话消息（宿主 ztools.ai 的最小子集；reasoning_content 等字段不透传）。 */
+export interface AiChatMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
 /** 字体文件下载源：tarball=npm 包 tgz（member 为包内目标文件，按 basename 匹配提取）；file=单文件直链。 */
 export type FontSource = { kind: 'file'; url: string } | { kind: 'tarball'; url: string; member: string }
 
@@ -143,6 +149,20 @@ export interface PlatformApi {
      * @returns 识别文本；无法识别或调用失败返回 null
      */
     recognize(dataUrl: string): Promise<string | null>
+  } | null
+
+  /**
+   * AI 文本调用：走宿主 ZTools「AI」能力（ztools.ai 非流式，使用用户在宿主中配置的默认模型）。
+   * 宿主未提供 AI 能力时为 null（浏览器开发态 / 旧版本宿主），调用方按能力缺失降级。
+   */
+  ai: {
+    /**
+     * 非流式对话一次，返回模型回复文本。
+     * @param messages 消息列表（system + user 等）
+     * @param opts.timeoutMs 超时毫秒数；到时 abort 调用
+     * @returns 回复文本；失败、超时或空回复返回 null（调用方静默降级）
+     */
+    chat(messages: AiChatMessage[], opts?: { timeoutMs?: number }): Promise<string | null>
   } | null
 
   /** 文档型存储（宿主 db / 浏览器 localStorage）。 */
