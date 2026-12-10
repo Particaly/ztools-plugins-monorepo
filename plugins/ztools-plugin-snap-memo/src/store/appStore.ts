@@ -3,7 +3,7 @@
  * 组件只读状态、只调动作；持久化经 repository，平台能力经 platform。
  * 删除即物理删除（删除前自动快照 + 5 秒撤销 Toast），无回收站。
  */
-import { computed, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
 import { platform, type ImageViewOutcome, type PasteOutcome } from '../platform'
 import { createRepository, type Repository } from './repository'
 import {
@@ -14,6 +14,8 @@ import {
 } from '../core/search'
 import { resolveSegments, parsePlaceholders, hasInputPlaceholder, type InputPrompt, type Segment } from '../core/placeholders'
 import { newGroupId, newMemoId } from '../core/id'
+import { quickModifierKeyLabel } from '../core/quickKeys'
+import { TOUR_STEPS } from '../core/tour'
 import { buildSeedData } from '../core/seed'
 import {
   buildExportPayload,
@@ -32,6 +34,7 @@ import {
   CONTENT_WARN_BYTES,
   IMAGE_MAX_BYTES,
   DEFAULT_SETTINGS,
+  RICH_HTML_MAX_BYTES,
   type Group,
   type GroupFilter,
   type Memo,
@@ -53,12 +56,22 @@ import {
   MAX_MEMO_IMAGES,
   allImageSlots,
   firstImageSlot,
-  hasImages,
   isImageOnlyContent,
   replaceImageTokenIds,
   stripImageTokens,
   uniqueImageIds
 } from '../core/inlineImage'
+import {
+  isRichFormatted,
+  parseRich,
+  plainToRich,
+  pruneRichImageSlots,
+  richToHtml,
+  richToPlain,
+  replaceRichImageSlots,
+  SECRET_CLASS,
+  type RichNode
+} from '../core/richContent'
 import { bytesToBlobUrl, generateThumb, THUMB_LARGE_MAX, THUMB_SMALL_MAX } from '../core/thumbnail'
 import { t } from '../i18n/zh-CN'
 
@@ -77,17 +90,21 @@ export interface EditorForm {
   mode: 'new' | 'edit'
   memoId: string | null
   title: string
-  /** 正文（含行内图片标记 {img:<slotId>}，图片在正文内原地排版）。 */
+  /** 正文的纯文本投影（含行内图片标记 {img:<slotId>}）：检索、粘贴、查重都认它。 */
   content: string
+  /** 富文本正文（规范 HTML）；没有用到富文本格式时为空串（保存时不落库，见 Memo.html）。 */
+  html: string
   groupId: string | null
   tagsText: string
   keyword: string
   pinned: boolean
-  sensitive: boolean
 }
 
 /** 编辑器顶栏字段弹窗的目标字段（一次只开一个）。 */
 export type EditorMetaField = 'group' | 'tags' | 'keyword'
+
+/** 富文本编辑器工具栏打开的弹层（一次只开一个）：段落样式 / 文字色 / 底色 / 链接 / 表格行列。 */
+export type EditorPop = 'block' | 'color' | 'highlight' | 'link' | 'table'
 
 export interface PendingPaste {
   memo: Memo
@@ -103,13 +120,28 @@ export interface ContextMenuState {
   y: number
   memoId?: string
   smartMatch?: SmartMatch
+  selectedText?: string
+  /** 右键点中已标记片段（未选中文本）时的命中快照：文字与当前已启用的行内标记；isCode 表示命中行内代码。 */
+  markedHit?: { text: string; marks: string[]; isCode?: boolean }
 }
 
-/** 应用内确认对话框（替代原生 window.confirm，宿主 WebView 可能禁用原生对话框）。 */
+/** 多动作确认框的动作按钮：danger 为真时按危险样式渲染；执行任意动作即视为确认并关闭弹窗。 */
+export interface ConfirmAction {
+  label: string
+  danger?: boolean
+  run: () => void
+}
+
+/**
+ * 应用内确认对话框（替代原生 window.confirm，宿主 WebView 可能禁用原生对话框）。
+ * 两种形态：onOk 单动作（确定/取消）；actions 多动作（弹窗内按序渲染多个动作按钮，
+ * 用于「删除分组时选择条目去向」这类一次确认里带分支选择的场景）。两者互斥，actions 优先。
+ */
 export interface ConfirmState {
   text: string
   danger?: boolean
-  onOk: () => void
+  onOk?: () => void
+  actions?: ConfirmAction[]
 }
 
 /** 批量操作浮条的目标分组选项。 */
@@ -122,6 +154,26 @@ export interface BatchGroupOption {
 export interface LightboxState {
   memoId: string
   imageId: string
+}
+
+/**
+ * 片段导航状态（列表键盘二级层）：条目展开后，+ 再次下钻，高亮在条目内的
+ * 可复制内容（代码片 / 智能片段 / 图片徽标）间移动，回车粘贴 / ⇧+回车仅复制。
+ * memoId 为当前条目；index = -1 表示尚在条目级（未下钻），≥0 表示片段高亮位。
+ */
+export interface SnippetNavState {
+  memoId: string
+  index: number
+}
+
+/**
+ * 分组切换时的列表状态快照（Tab 循环分组 / 分组栏点击共用）：
+ * 保存某分组上次的选中条目、键盘展开集与片段导航，切回该分组时还原。
+ */
+interface FilterKbSnapshot {
+  selectionId: string | null
+  expandedIds: string[]
+  snippetNav: SnippetNavState | null
 }
 
 /** 图片缩略图运行时状态（内存缓存，不落库；small/large 为缩小后的 dataURL）。 */
@@ -137,7 +189,7 @@ export interface ImageThumbState {
 }
 
 const DRAFT_MAX_AGE_MS = 10 * 60 * 1000
-/** 图片 dataURL 运行时缓存上限（条数；超限淘汰最久未访问，附件/kv 仍可回源）。 */
+/** 图片 dataURL 运行时缓存上限（条数；超限淘汰最久未访问，文件存储/附件仍可回源）。 */
 const IMAGE_CACHE_MAX = 48
 /** 缩略图缓存上限（条数；小图仅数十 KB，可放大缓存）。 */
 const THUMB_CACHE_MAX = 300
@@ -145,6 +197,14 @@ const THUMB_CACHE_MAX = 300
 const IMAGE_DISPLAY_CACHE_MAX = 64
 /** 缩略图生成并发数（解码占主线程，限流避免滚动时打满）。 */
 const THUMB_CONCURRENCY = 2
+/**
+ * 旧图片副本（数据库附件）在迁到文件存储后的保留期：删除会随云同步扩散到其他设备，
+ * 而图片文件不进同步——其他设备要先靠这份副本迁出自己的本地文件，所以给一段宽限期再清。
+ */
+const LEGACY_IMAGE_GRACE_MS = 30 * 24 * 60 * 60 * 1000
+/** 旧图迁移每批张数与批间让出主线程的时间（像素读写是同步 IPC，攒多了会卡首屏）。 */
+const IMAGE_MIGRATE_CHUNK = 4
+const IMAGE_MIGRATE_DELAY_MS = 200
 
 let toastSeq = 1
 
@@ -168,19 +228,59 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
      * 状态进 store 供全局键盘路由感知——弹窗开着时 Esc 只关弹窗，不关编辑器。
      */
     editorMeta: null as EditorMetaField | null,
+    /**
+     * 富文本编辑器的工具栏弹层（段落样式 / 色板 / 链接 / 表格）；null 表示没开。
+     * 进 store 供全局键盘路由感知——弹层开着时 Esc 只关弹层，不关编辑器，回车也不触发保存。
+     */
+    editorPop: null as EditorPop | null,
+    /**
+     * 正文编辑区是否处于「锁定输入态」：进入编辑器默认只是焦点落在正文（未锁定），裸 Tab 照常切换焦点；
+     * 单击编辑区或直接输入即锁定——此时 Tab / Shift+Tab 作用为缩进 / 减少缩进，Esc 退出锁定（不关编辑器）。
+     * 进 store 供全局键盘路由感知：锁定时 Esc 交给编辑器退出锁定，而不是关闭编辑器。
+     */
+    editorLocked: false,
     /** 分组管理弹窗（列表视图上的浮层）：全局键盘路由需感知，Esc 先关弹窗而不是退出插件 */
     showGroupManager: false,
+    /** 顶栏「更多」下拉菜单（帮助/数据/设置/管理分组收纳于此）：Esc 优先关菜单 */
+    showToolbarMenu: false,
     /** 条目右键菜单（屏幕坐标定位；null 表示关闭）。 */
     contextMenu: null as ContextMenuState | null,
+    /** 已临时展开敏感片段的条目（按条目粒度：一次揭开该条目里的全部标记，重进列表即复原）。 */
     revealSensitive: new Set<string>(),
+    /**
+     * 快贴修饰键按住态：列表里每个可复制内容（代码片 / 智能片段 / 图片徽标）显示序号键帽
+     * （1~9 后接 a~z），修饰键+键 或 修饰键+单击 直达粘贴。
+     * 由 App 的修饰键按下/抬起与窗口失焦驱动，抬起即隐藏；编号绘制见 core/quickKeyBadges。
+     */
+    quickKeysVisible: false,
+    /**
+     * 简洁模式下的展开条目集合（键盘 + / - 与鼠标点击展开共用）：
+     * 统一收进 store——分组切换快照（filterKbSnapshots）才能同时还原
+     * 键盘与鼠标两条路径的展开现场；展示模式切换 / 视图离开时复位。
+     */
+    expandedIds: new Set<string>(),
+    /** 片段导航状态（null 表示未在导航中）；Esc / - / 视图切换时清空。 */
+    snippetNav: null as SnippetNavState | null,
     /** 批量多选模式与选中集合（Mod+A 进入/退出）。 */
     batchMode: false,
     batchSelection: new Set<string>(),
     batchAnchor: null as string | null,
     /** 应用内确认对话框；null 表示关闭。 */
     confirm: null as ConfirmState | null,
+    /**
+     * 待执行的快捷粘贴（修饰键+序号 / 修饰键+单击 登记，修饰键抬起后执行）。
+     * 不能按下就贴：宿主 hideMainWindowPasteText 内部是「隐藏窗口 + 模拟 Ctrl+V」，
+     * 修饰键还按着时模拟出来的组合键会被污染，前台应用收不到（窗口收起了但什么都没贴上）。
+     */
+    pendingQuickPaste: null as (() => void) | null,
     /** 快捷键帮助浮层。 */
     helpVisible: false,
+    /**
+     * 新手引导当前步骤（TOUR_STEPS 下标）；null 表示没在引导中。
+     * 引导是独占的模态层：打开期间列表快捷键、序号快贴与粘贴全部让位（见 App 的键盘路由与
+     * triggerQuickKey 的守卫），保证「跟着做一遍」不会误触发真实粘贴。
+     */
+    tourStep: null as number | null,
     /** 图片全屏浮层（null 表示关闭）；←/→ 在当前列表全部图片（跨条目展开）间切换。 */
     lightbox: null as LightboxState | null,
     toasts: [] as Toast[],
@@ -193,7 +293,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     backupAt: null as number | null,
     /** 编辑器暂存的新增/换图像素（图片槽 ID → dataURL）：仅存内存，保存时落盘、取消即弃。 */
     editorImages: {} as Record<string, string>,
-    /** 图片 dataURL 运行时缓存（图片槽 ID → dataURL，LRU 淘汰），首次渲染时从附件/kv 惰性加载。 */
+    /** 图片 dataURL 运行时缓存（图片槽 ID → dataURL，LRU 淘汰），首次渲染时从文件存储/附件惰性加载。 */
     imageUrls: {} as Record<string, string>,
     /** 图片缩略图缓存（图片槽 ID → 缩小图，LRU 淘汰）；列表渲染只走这里，不再解码原图。 */
     imageThumbs: {} as Record<string, ImageThumbState>,
@@ -228,20 +328,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   })
 
   const activeMemos = computed(() => {
-    switch (state.filter) {
-      case 'all':
-        return state.memos
-      case 'pinned':
-        return state.memos.filter((m) => m.pinned)
-      case 'recent':
-        return state.memos.filter((m) => m.lastUsedAt).sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))
-      case 'images':
-        return state.memos.filter((m) => hasImages(m))
-      default: {
-        const gid = state.filter.slice('group:'.length)
-        return state.memos.filter((m) => m.groupId === gid)
-      }
-    }
+    if (state.filter === 'all') return state.memos
+    const gid = state.filter.slice('group:'.length)
+    return state.memos.filter((m) => m.groupId === gid)
   })
 
   const results = computed<ScoredMemo[]>(() => {
@@ -264,6 +353,47 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     const idx = selectionIndex.value
     return idx >= 0 ? visibleMemos.value[idx] ?? null : null
   })
+
+  // ---- 分组切换的键盘/选中状态缓存 ----
+  // Tab 循环分组与分组栏点击切走时保存快照、切回时还原；搜索词等会改变列表内容的
+  // 路径按复位处理并清空缓存（旧快照对应的条目集合已不可信）。仅存内存（会话级）。
+
+  /** 每个分组一份快照；键 'all' = 全部、'group:<id>' = 具体分组、'ungrouped' 兜底。 */
+  const filterKbSnapshots = new Map<string, FilterKbSnapshot>()
+
+  /** 当前分组筛选的快照键（与 GroupFilter 值一一对应）。 */
+  function snapshotKey(filter: GroupFilter): string {
+    return filter
+  }
+
+  /** 保存当前分组的选中/展开/导航快照（列表路径调用，非列表视图直接跳过）。 */
+  function saveFilterSnapshot(): void {
+    if (state.view !== 'list') return
+    filterKbSnapshots.set(snapshotKey(state.filter), {
+      selectionId: state.selectionId,
+      expandedIds: [...state.expandedIds],
+      snippetNav: state.snippetNav ? { ...state.snippetNav } : null
+    })
+  }
+
+  /** 还原目标分组的快照；无快照（首次进入该分组）回退为选中首条 + 全复位。 */
+  function restoreFilterSnapshot(filter: GroupFilter): void {
+    const snap = filterKbSnapshots.get(snapshotKey(filter))
+    if (snap) {
+      state.selectionId = snap.selectionId
+      state.expandedIds = new Set(snap.expandedIds)
+      state.snippetNav = snap.snippetNav ? { ...snap.snippetNav } : null
+    } else {
+      state.selectionId = null
+      state.expandedIds = new Set()
+      state.snippetNav = null
+    }
+  }
+
+  /** 清空全部分组快照（搜索词变化、数据增删等列表内容不可信的场景）。 */
+  function clearFilterSnapshots(): void {
+    filterKbSnapshots.clear()
+  }
 
   /** 批量浮条的分组下拉选项（未分组 + 现有分组）。 */
   const batchGroupOptions = computed<BatchGroupOption[]>(() => [
@@ -379,21 +509,116 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   function init(): void {
     reload()
     seedIfNeeded()
+    const backup = repo.loadBackup()
+    purgeLegacyImagesIfDue(backup)
+    collectImageGarbage(backup)
+    migrateImageFiles()
     applyTheme()
-    state.backupAt = repo.loadBackup()?.savedAt ?? null
+    state.backupAt = backup?.savedAt ?? null
     reconcileKeywordFeatures()
     state.ready = true
+    // 首次安装自动播放一次新手引导（本机没看过才播）：此时 seed 数据已就位，锚点都能定位
+    if (!repo.isTourDone()) state.tourStep = 0
   }
 
   /** 云端数据到达（onDbPull）：编辑中不打断，其余情况刷新列表。 */
   function onDbSync(): void {
     if (!state.ready || state.editor !== null) return
     reload()
+    // 数据可能增删：分组快照对应的条目集合不可信，清空（当前键盘状态 prune 兜底）
+    clearFilterSnapshots()
+    pruneKbState()
     reconcileKeywordFeatures()
+    // 同步过来的条目可能带着还没迁走的旧图
+    migrateImageFiles()
     toast(t('toasts.dbSynced'), { kind: 'info' })
   }
 
-  // ---------- 主题 ----------
+  // ---------- 图片文件存储维护：旧图迁移 / 孤儿回收 / 旧副本清理 ----------
+  // 图片像素按内容寻址存成文件（见 store/repository.ts），不再随条目文档增删，所以需要三件日常维护。
+  // 三者都只在启动时做：此时没有编辑器、没有导入在途，条目集合是稳定的。
+
+  /** 旧图迁移的排程句柄（同一时刻只排一批；null 表示没有在途的批）。 */
+  let migrateTimer: ReturnType<typeof setTimeout> | null = null
+
+  /**
+   * 回收孤儿图片文件：没有任何条目（含自动备份快照——恢复备份还要用）引用的文件即孤儿。
+   * 来源有三种：条目删除或换图后的遗留、导入覆盖后不再被引用的图、旧图迁移到一半。
+   * 有坏文档时不回收：读不出来的条目可能还引用着这些图。
+   */
+  function collectImageGarbage(backup = repo.loadBackup()): void {
+    if (!repo.hasImageFiles() || state.brokenDocs > 0) return
+    const live = new Set<string>()
+    for (const memo of [...state.memos, ...(backup?.memos ?? [])]) {
+      for (const img of memo.images ?? []) if (img.sha256) live.add(img.sha256)
+    }
+    for (const sha256 of repo.listImageFiles()) {
+      if (!live.has(sha256)) repo.removeImageFile(sha256)
+    }
+  }
+
+  /**
+   * 旧副本清理：宽限期到后，删除旧槽存储里不再需要的桩文档。
+   * 仍要保留的只有两种——没迁成功的旧图（它是唯一副本），以及元数据带哈希但本机缺文件的图
+   * （另一台设备先迁好了，本机还要靠这份副本补出自己的文件）。宽限期从本机第一次用上文件存储算起。
+   */
+  function purgeLegacyImagesIfDue(backup = repo.loadBackup()): void {
+    if (!repo.hasImageFiles()) return
+    const now = Date.now()
+    let due = repo.getLegacyPurgeAt()
+    if (due === null) {
+      due = now + LEGACY_IMAGE_GRACE_MS
+      repo.setLegacyPurgeAt(due)
+    }
+    if (now < due) return
+    const stored = new Set(repo.listImageFiles())
+    const keep = new Set<string>()
+    for (const memo of [...state.memos, ...(backup?.memos ?? [])]) {
+      for (const img of memo.images ?? []) if (!img.sha256 || !stored.has(img.sha256)) keep.add(img.id)
+    }
+    repo.purgeLegacyImages(keep)
+  }
+
+  /**
+   * 旧图迁移：把还在数据库附件里的像素搬进文件存储，分批进行（批间让出主线程，不拖慢首屏）。
+   * 一张图需要处理 = 还没有文件哈希，或元数据已有哈希但本机没有对应文件
+   * （云同步只带元数据不带文件：这时从本机的旧副本补出自己的文件）。
+   * 读不到像素（副本已丢）或写文件失败的图留待下次启动重试。
+   */
+  function migrateImageFiles(): void {
+    if (!repo.hasImageFiles() || migrateTimer !== null) return
+    const stored = new Set(repo.listImageFiles())
+    const pending: Array<{ memo: Memo; img: MemoImage }> = []
+    for (const memo of state.memos) {
+      for (const img of memo.images ?? []) if (!img.sha256 || !stored.has(img.sha256)) pending.push({ memo, img })
+    }
+    let cursor = 0
+    const runBatch = (): void => {
+      migrateTimer = null
+      for (const { memo, img } of pending.slice(cursor, cursor + IMAGE_MIGRATE_CHUNK)) migrateOneImage(memo, img)
+      cursor += IMAGE_MIGRATE_CHUNK
+      if (cursor < pending.length) migrateTimer = setTimeout(runBatch, IMAGE_MIGRATE_DELAY_MS)
+    }
+    if (pending.length > 0) migrateTimer = setTimeout(runBatch, IMAGE_MIGRATE_DELAY_MS)
+  }
+
+  /**
+   * 迁移一张图：旧槽读像素 → 写文件存储 → 元数据记下 sha256 并落库（不改 updatedAt：这不是用户编辑）。
+   * 元数据已带哈希而字节对不上时不动元数据，避免把分歧写回同步；落库失败时内存里仍记为已迁移，
+   * 之后任意一次持久化会把它带上。
+   */
+  function migrateOneImage(memo: Memo, img: MemoImage): void {
+    const legacy = repo.loadImageBytes(img.id)
+    if (!legacy) return
+    const file = repo.storeImageBytes(legacy.bytes, legacy.mime)
+    if (!file) return
+    // 元数据已带哈希：相等说明只是补出了本机文件，不等说明两处字节对不上——都不改元数据，
+    // 避免把分歧写回同步
+    if (img.sha256) return
+    img.sha256 = file.sha256
+    img.mime = file.mime
+    repo.saveMemo(memo)
+  }
 
   /** 按设置的主题模式计算生效明暗：dark 固定暗色，light 固定亮色，system 跟随系统。 */
   function applyTheme(): void {
@@ -410,6 +635,10 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
 
   function setQuery(q: string): void {
     state.query = q
+    // 搜索词会改变列表内容：各分组快照对应的条目集合不可信，清空——
+    // 之后切分组的快照从这次搜索结果重新积累
+    clearFilterSnapshots()
+    pruneKbState()
     const vis = visibleMemos.value
     if (vis.length > 0) {
       if (!state.selectionId || !vis.some((m) => m.id === state.selectionId)) state.selectionId = vis[0].id
@@ -469,16 +698,33 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.editorMeta = null
   }
 
+  /** 打开 / 关闭富文本编辑器的工具栏弹层（传 null 即关闭）。 */
+  function setEditorPop(pop: EditorPop | null): void {
+    state.editorPop = pop
+  }
+
+  /** 进入 / 退出正文编辑区的「锁定输入态」（传 false 即退出，Esc 用）。 */
+  function setEditorLocked(locked: boolean): void {
+    state.editorLocked = locked
+  }
+
   function cycleFilter(direction: 1 | -1): void {
-    const chips: GroupFilter[] = ['all', 'pinned', 'recent', 'images', ...state.groups.map((g) => `group:${g.id}` as GroupFilter)]
+    const chips: GroupFilter[] = ['all', ...state.groups.map((g) => `group:${g.id}` as GroupFilter)]
     const idx = chips.indexOf(state.filter)
     const next = chips[((idx === -1 ? 0 : idx + direction) + chips.length) % chips.length]
     setFilter(next)
   }
 
   function setFilter(filter: GroupFilter): void {
+    if (filter === state.filter) return
+    // Tab / 分组栏切换：先存旧分组的选中/展开/导航，再还原目标分组的快照——
+    // 没有快照（首次进入）时回退为选中首条 + 键盘状态全复位
+    saveFilterSnapshot()
     state.filter = filter
-    state.selectionId = visibleMemos.value[0]?.id ?? null
+    restoreFilterSnapshot(filter)
+    if (!state.selectionId || !visibleMemos.value.some((m) => m.id === state.selectionId)) {
+      state.selectionId = visibleMemos.value[0]?.id ?? null
+    }
   }
 
   // ---------- 视图 ----------
@@ -488,6 +734,12 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       state.previousView = state.view
       state.view = view
     }
+    // 离开列表即收起键帽（序号快贴语义只属于列表）
+    state.quickKeysVisible = false
+    state.pendingQuickPaste = null
+    // 键盘展开与片段导航只属于列表会话，离开即复位
+    state.expandedIds.clear()
+    state.snippetNav = null
     state.batchSelection.clear()
     state.batchAnchor = null
     state.contextMenu = null
@@ -506,16 +758,63 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.confirm = { text, danger: opts.danger, onOk }
   }
 
+  /**
+   * 多动作确认框（如「删除分组时选择条目去向」）：弹窗内按序渲染动作按钮，
+   * 点任意动作即执行并关闭，本身就是这次操作的一次确认；Esc / 点遮罩取消。
+   */
+  function requestMultiConfirm(text: string, actions: ConfirmAction[]): void {
+    state.confirm = { text, actions }
+  }
+
   function resolveConfirm(ok: boolean): void {
     const c = state.confirm
     state.confirm = null
-    if (ok && c) c.onOk()
+    if (ok && c) c.onOk?.()
+  }
+
+  /** 执行多动作确认框里的某个动作并关闭弹窗；弹窗已被取消时忽略（迟到的点击不执行）。 */
+  function runConfirmAction(index: number): void {
+    const c = state.confirm
+    const action = c?.actions?.[index]
+    if (!c || !action) return
+    state.confirm = null
+    action.run()
   }
 
   // ---------- 帮助浮层 ----------
 
   function toggleHelp(visible?: boolean): void {
     state.helpVisible = visible ?? !state.helpVisible
+  }
+
+  // ---------- 新手引导 ----------
+
+  /** 开始（或重播）引导：锚点都在列表页，先关掉可能开着的浮层并回到列表。 */
+  function startTour(): void {
+    state.helpVisible = false
+    state.showToolbarMenu = false
+    state.showGroupManager = false
+    if (state.view !== 'list') switchView('list')
+    state.tourStep = 0
+  }
+
+  /** 下一步；已是最后一步时按「开始使用」结束引导。 */
+  function nextTourStep(): void {
+    if (state.tourStep === null) return
+    if (state.tourStep >= TOUR_STEPS.length - 1) endTour()
+    else state.tourStep += 1
+  }
+
+  function prevTourStep(): void {
+    if (state.tourStep === null) return
+    state.tourStep = Math.max(0, state.tourStep - 1)
+  }
+
+  /** 结束引导（看完与跳过同一条路径）：记一次已看过，下次进入不再自动弹出。 */
+  function endTour(): void {
+    if (state.tourStep === null) return
+    state.tourStep = null
+    repo.markTourDone()
   }
 
   // ---------- 粘贴 ----------
@@ -546,14 +845,28 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     }
   }
 
-  /** 取图片 dataURL（LRU 缓存；超限淘汰最久未访问，需要时从附件/kv 回源）。粘贴/复制/OCR 等宿主 API 路径用。 */
+  /** 按槽 ID 找图片元数据（在全部条目里查；旧结构单图没有 images 条目，返回 undefined）。 */
+  function imageMeta(slotId: string): MemoImage | undefined {
+    for (const memo of state.memos) {
+      const img = memo.images?.find((x) => x.id === slotId)
+      if (img) return img
+    }
+    return undefined
+  }
+
+  /** 按槽 ID 读原始字节：有元数据走仓库（文件存储优先、回退旧槽），旧结构单图直接按槽读旧存储。 */
+  function loadSlotBytes(slotId: string): { bytes: Uint8Array; mime: string } | null {
+    return repo.loadImageBytes(imageMeta(slotId) ?? slotId)
+  }
+
+  /** 取图片 dataURL（LRU 缓存；超限淘汰最久未访问，需要时从文件存储/旧槽回源）。粘贴/复制/OCR 等宿主 API 路径用。 */
   function memoImage(slotId: string): string {
     const cached = state.imageUrls[slotId]
     if (cached) {
       touchImageCache(slotId)
       return cached
     }
-    const url = repo.loadImage(slotId)
+    const url = repo.loadImage(imageMeta(slotId) ?? slotId)
     if (url) cacheImage(slotId, url)
     return url ?? ''
   }
@@ -568,7 +881,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       touchDisplayCache(slotId)
       return cached
     }
-    const data = repo.loadImageBytes(slotId)
+    const data = loadSlotBytes(slotId)
     if (!data) return ''
     const url = bytesToBlobUrl(data.bytes, data.mime)
     state.imageDisplays[slotId] = url
@@ -625,7 +938,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   async function generateThumbJob(slotId: string): Promise<void> {
     const entry = state.imageThumbs[slotId]
     if (!entry || entry.status !== 'pending') return
-    const data = repo.loadImageBytes(slotId)
+    const data = loadSlotBytes(slotId)
     if (!data) {
       entry.status = 'failed'
       return
@@ -668,7 +981,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   function ensureThumbLarge(slotId: string): void {
     const entry = state.imageThumbs[slotId]
     if (!entry || entry.status !== 'ready' || entry.large) return
-    const data = repo.loadImageBytes(slotId)
+    const data = loadSlotBytes(slotId)
     if (!data) return
     const source = bytesToBlobUrl(data.bytes, data.mime)
     void generateThumb(source, THUMB_LARGE_MAX).then((result) => {
@@ -796,11 +1109,70 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     await pasteMemo(memo, { copyOnly })
   }
 
-  async function quickPaste(index: number): Promise<boolean> {
-    const memo = visibleMemos.value[index]
+  /**
+   * 快贴片段（序号键帽 / 修饰键+单击可复制内容）：把该片段直接粘贴到前台应用。
+   * 与整条粘贴共用同一条降级链（含「粘贴后恢复剪贴板」），但不记使用次数——
+   * 片段只是整条内容的一部分，计次会把统计摊薄成噪声。
+   */
+  async function pasteSnippet(text: string): Promise<void> {
+    const outcome = await platform.pasteText(text, { restoreClipboard: state.settings.restoreClipboard })
+    reportPasteOutcome(outcome)
+  }
+
+  /** 快贴图片片段：粘贴图片本体（摘要里的图片徽标 / 行内图）。 */
+  async function pasteImageSlot(id: string): Promise<void> {
+    const dataUrl = memoImage(id)
+    if (!dataUrl) {
+      toast(t('toasts.imageMissing'), { kind: 'error' })
+      return
+    }
+    const outcome = await platform.pasteImage(dataUrl, { restoreClipboard: state.settings.restoreClipboard })
+    reportPasteOutcome(outcome)
+  }
+
+  /**
+   * 快贴修饰键+单击条目空白处：按条目 ID 直达粘贴整条（不先改选中态——粘贴后插件通常立即退出，
+   * 改选中会让列表在退出前闪一下）。
+   */
+  async function quickPasteMemo(id: string): Promise<boolean> {
+    const memo = state.memos.find((m) => m.id === id)
     if (!memo) return false
     await pasteMemo(memo)
     return true
+  }
+
+  /**
+   * 序号快贴登记：按住快贴修饰键时只记下「松手后要贴什么」并给一句提示，
+   * 等修饰键抬起由 flushQuickPaste 真正执行——按住期间宿主的模拟粘贴会被修饰键污染。
+   * 提示里的键名按当前设置生成（Alt / Ctrl / Shift / Win、macOS 为对应符号）。
+   */
+  function queueQuickPaste(run: () => void): void {
+    state.pendingQuickPaste = run
+    toast(
+      t('toasts.releaseModifierToPaste', {
+        mod: quickModifierKeyLabel(state.settings.quickKeyModifier, platform.isMac)
+      }),
+      { kind: 'info', duration: 1400 }
+    )
+  }
+
+  /** 快贴修饰键抬起：执行登记的粘贴（延后一拍，让按键抬起先落到系统层再模拟 Ctrl+V）。 */
+  function flushQuickPaste(): void {
+    const run = state.pendingQuickPaste
+    state.pendingQuickPaste = null
+    if (!run) return
+    setTimeout(run, 80)
+  }
+
+  /** 放弃登记（窗口失焦、离开列表、插件退出）。 */
+  function cancelQuickPaste(): void {
+    state.pendingQuickPaste = null
+  }
+
+  /** 快贴修饰键按住态显隐：只在列表视图、非多选模式下显示键帽（其余视图/多选下快贴无此语义）。 */
+  function setQuickKeysVisible(visible: boolean): void {
+    const next = visible && state.view === 'list' && !state.batchMode
+    if (state.quickKeysVisible !== next) state.quickKeysVisible = next
   }
 
   // ---------- 编辑器 ----------
@@ -844,13 +1216,15 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       memoId: form.memoId ?? null,
       title: form.title ?? '',
       content,
+      html: form.html ?? '',
       groupId: form.groupId ?? null,
       tagsText: form.tagsText ?? '',
       keyword: form.keyword ?? '',
-      pinned: form.pinned ?? false,
-      sensitive: form.sensitive ?? false
+      pinned: form.pinned ?? false
     }
     state.editorMeta = null
+    state.editorPop = null
+    state.editorLocked = false
     switchView('editor')
   }
 
@@ -861,13 +1235,14 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       mode: 'edit',
       memoId: memo.id,
       title: memo.title,
-      // 正文原样载入（含图片标记）：编辑器把标记渲染为行内图片，保存时按标记对齐像素
+      // 正文原样载入（含图片标记）：编辑器把标记渲染为行内图片，保存时按标记对齐像素；
+      // 富文本条目连同 html 一起载入（没有 html 的旧条目由编辑器按纯文本逐行载入）
       content: memo.content,
+      html: memo.html ?? '',
       groupId: memo.groupId,
       tagsText: memo.tags.join(', '),
       keyword: memo.keyword ?? '',
-      pinned: memo.pinned,
-      sensitive: memo.sensitive
+      pinned: memo.pinned
     })
   }
 
@@ -892,13 +1267,10 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     return state.memos.some((m) => m.id !== excludeId && m.keyword === kw)
   }
 
-  /** 刚保存的条目应立即可见：被分组/置顶/图片筛选或搜索词隐藏时逐层复位并选中。 */
+  /** 刚保存的条目应立即可见：被分组筛选或搜索词隐藏时逐层复位并选中。 */
   function revealAfterSave(saved: Memo): void {
     const matchesFilter =
       state.filter === 'all' ||
-      (state.filter === 'pinned' && saved.pinned) ||
-      (state.filter === 'recent' && Boolean(saved.lastUsedAt)) ||
-      (state.filter === 'images' && hasImages(saved)) ||
       (state.filter.startsWith('group:') && state.filter.slice('group:'.length) === (saved.groupId ?? ''))
     if (!matchesFilter) setFilter('all')
     if (state.query && !visibleMemos.value.some((m) => m.id === saved.id)) {
@@ -929,42 +1301,53 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     const prevMemo = form.mode === 'edit' && form.memoId ? state.memos.find((m) => m.id === form.memoId) : undefined
     const prevImages = prevMemo?.images ?? []
     const nextImages: MemoImage[] = []
+    // 只有文件存储不可用时才需要写旧槽存储（保存条目之后落盘）
     const pixelsToSave: Array<{ slotId: string; dataUrl: string }> = []
     const known = new Set<string>()
     for (const slotId of referenced) {
       const dataUrl = state.editorImages[slotId]
-      if (dataUrl) {
-        const parsed = parseDataUrl(dataUrl)
-        if (!parsed) continue
-        const byteSize = dataUrlBytes(dataUrl)
-        if (exceedsImageLimit(byteSize)) {
-          toast(t('toasts.imageTooLarge', { mb: Math.round(IMAGE_MAX_BYTES / 1024 / 1024) }), { kind: 'error' })
-          return false
-        }
-        // 文件头解析原始像素尺寸（列表尺寸徽标用，不触发像素解码）
-        const dims = imageDimensions(base64ToBytes(parsed.base64))
-        nextImages.push({
-          id: slotId,
-          mime: parsed.mime,
-          hash: fnv1aHash(dataUrl),
-          width: dims?.width ?? 0,
-          height: dims?.height ?? 0,
-          bytes: byteSize
-        })
-        pixelsToSave.push({ slotId, dataUrl })
-        known.add(slotId)
-      } else {
+      if (!dataUrl) {
         // 未变的既有图：元数据原样保留（含已识别的 OCR 文本）
         const prev = prevImages.find((img) => img.id === slotId)
         if (prev) {
           nextImages.push(prev)
           known.add(slotId)
         }
+        continue
       }
+      const parsed = parseDataUrl(dataUrl)
+      if (!parsed) continue
+      const byteSize = dataUrlBytes(dataUrl)
+      if (exceedsImageLimit(byteSize)) {
+        toast(t('toasts.imageTooLarge', { mb: Math.round(IMAGE_MAX_BYTES / 1024 / 1024) }), { kind: 'error' })
+        return false
+      }
+      const bytes = base64ToBytes(parsed.base64)
+      // 文件头解析原始像素尺寸（列表尺寸徽标用，不触发像素解码）
+      const dims = imageDimensions(bytes)
+      // 像素优先写进文件存储（内容寻址，不进数据库）；写不进去时回退旧槽存储
+      const stored = repo.storeImageBytes(bytes, parsed.mime)
+      nextImages.push({
+        id: slotId,
+        mime: stored?.mime ?? parsed.mime,
+        hash: fnv1aHash(dataUrl),
+        sha256: stored?.sha256,
+        width: dims?.width ?? 0,
+        height: dims?.height ?? 0,
+        bytes: byteSize
+      })
+      if (!stored) pixelsToSave.push({ slotId, dataUrl })
+      known.add(slotId)
     }
     const content = referenced.length > 0 ? pruneUnknownTokens(rawContent, known) : rawContent
+    // 富文本正文只在确实用到格式时存在（空串 = 纯文本条目）；与 content 引用同一批图片槽
+    const html = form.html.trim() ? pruneRichImageSlots(form.html, known) : undefined
 
     if (new Blob([content]).size > CONTENT_MAX_BYTES) {
+      toast(t('toasts.contentTooLarge'), { kind: 'error' })
+      return false
+    }
+    if (html && new Blob([html]).size > RICH_HTML_MAX_BYTES) {
       toast(t('toasts.contentTooLarge'), { kind: 'error' })
       return false
     }
@@ -982,6 +1365,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       Object.assign(existing, {
         title: form.title.trim(),
         content,
+        html,
         kind,
         images: nextImages.length > 0 ? nextImages : undefined,
         // v1 单图字段彻底退役（内存对象同步清理，避免再落库）
@@ -995,7 +1379,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
         tags,
         keyword: form.keyword.trim() || undefined,
         pinned: form.pinned,
-        sensitive: form.sensitive,
         updatedAt: now
       })
       saved = existing
@@ -1005,6 +1388,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
         id: newMemoId(),
         title: form.title.trim(),
         content,
+        html,
         kind,
         images: nextImages.length > 0 ? nextImages : undefined,
         ocrText,
@@ -1012,7 +1396,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
         tags,
         keyword: form.keyword.trim() || undefined,
         pinned: form.pinned,
-        sensitive: form.sensitive,
         order: minOrder() - 1,
         useCount: 0,
         lastUsedAt: null,
@@ -1026,7 +1409,8 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       toast(t('toasts.saveFailed'), { kind: 'error' })
       return false
     }
-    // 新增/换图像素落盘（槽桩文档）；从正文移除的槽清理桩文档与缓存
+    // 回退旧槽存储的像素落盘；从正文移除的槽清理旧槽数据与缓存
+    //（已在文件存储里的图不删：文件按内容寻址、可能被别的条目共用，由启动时的孤儿回收清理）
     for (const item of pixelsToSave) {
       if (!repo.saveImage(item.slotId, item.dataUrl)) {
         toast(t('toasts.saveFailed'), { kind: 'error' })
@@ -1076,6 +1460,8 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     repo.clearDraft()
     state.editorImages = {}
     state.editorMeta = null
+    state.editorPop = null
+    state.editorLocked = false
     state.editor = null
     switchView('list')
   }
@@ -1089,10 +1475,10 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     return (
       memo.title !== form.title.trim() ||
       memo.content !== form.content ||
+      (memo.html ?? '') !== form.html ||
       memo.tags.join(', ') !== form.tagsText ||
       (memo.keyword ?? '') !== form.keyword.trim() ||
       memo.pinned !== form.pinned ||
-      memo.sensitive !== form.sensitive ||
       (memo.groupId ?? '') !== (form.groupId ?? '')
     )
   }
@@ -1101,10 +1487,15 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   function saveDraft(): void {
     const form = state.editor
     if (!form || !isFormDirty(form)) return
-    // 既有图的标记保留（像素在库里）；仅本次新增又未保存的图剥离
+    // 既有图的标记保留（像素已落盘）；仅本次新增又未保存的图剥离
     const ephemeral = new Set(Object.keys(state.editorImages))
     const keep = new Set(uniqueImageIds(form.content).filter((id) => !ephemeral.has(id)))
-    repo.saveDraft({ ...form, content: pruneUnknownTokens(form.content, keep), savedAt: Date.now() })
+    repo.saveDraft({
+      ...form,
+      content: pruneUnknownTokens(form.content, keep),
+      html: form.html ? pruneRichImageSlots(form.html, keep) : form.html,
+      savedAt: Date.now()
+    })
   }
 
   function tryRestoreDraft(): void {
@@ -1120,7 +1511,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   // ---------- 删除 / 批量 ----------
 
   /**
-   * 物理删除一条备忘：删除前自动快照；为撤销保留全部图片像素（按图片槽），
+   * 物理删除一条备忘：删除前自动快照；为撤销保留旧图的像素（按图片槽），
    * 撤销窗口内可完整恢复（含触发词与使用统计）。
    */
   function deleteMemo(id: string): void {
@@ -1137,6 +1528,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     if (state.selectionId === id) {
       state.selectionId = visibleMemos.value[Math.min(idx, visibleMemos.value.length - 1)]?.id ?? null
     }
+    // 数据增删：其他分组的快照也可能引用被删条目，一并作废
+    clearFilterSnapshots()
+    pruneKbState()
     toast(t('toasts.deleted'), {
       kind: 'info',
       actionLabel: t('toasts.undo'),
@@ -1161,17 +1555,21 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     if (state.selectionId === id) state.selectionId = visibleMemos.value[0]?.id ?? null
   }
 
-  /** 取一条备忘全部图片的像素（槽 ID → dataURL；撤销/副本恢复用，读不到的槽跳过）。 */
+  /**
+   * 取一条备忘旧图的像素（槽 ID → dataURL；撤销/副本恢复用，读不到的槽跳过）。
+   * 已在文件存储里的图不用取：图片文件不随条目删除，撤销时把条目写回即可重新读到的。
+   */
   function collectMemoPixels(memo: Memo): Record<string, string> {
     const pixels: Record<string, string> = {}
-    for (const slot of allImageSlots(memo)) {
-      const url = memoImage(slot)
-      if (url) pixels[slot] = url
+    for (const img of memo.images ?? []) {
+      if (img.sha256) continue
+      const url = memoImage(img.id)
+      if (url) pixels[img.id] = url
     }
     return pixels
   }
 
-  /** 把暂存的像素写回各图片槽并预热缓存（撤销删除/批量恢复共用）。 */
+  /** 把暂存的旧图像素写回各图片槽并预热缓存（撤销删除/批量恢复共用）。 */
   function restoreMemoPixels(pixels: Record<string, string>): void {
     for (const [slot, dataUrl] of Object.entries(pixels)) {
       if (repo.saveImage(slot, dataUrl)) cacheImage(slot, dataUrl)
@@ -1189,10 +1587,11 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     const memo = state.memos.find((m) => m.id === id)
     if (!memo) return
     const now = Date.now()
-    // 副本的图片槽全部换新 ID 并改写正文标记：与原图独立，删除/换图互不影响
+    // 副本的图片槽全部换新 ID 并改写正文标记（纯文本与富文本两份）：与原图独立，删除/换图互不影响
     const slotMapping = new Map<string, string>()
     let images = memo.images
     let content = memo.content
+    let html = memo.html
     if (memo.images && memo.images.length > 0) {
       images = memo.images.map((img) => {
         const nextId = newMemoId()
@@ -1200,6 +1599,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
         return { ...img, id: nextId }
       })
       content = replaceImageTokenIds(content, slotMapping)
+      if (html) html = replaceRichImageSlots(html, slotMapping)
     }
     const copy: Memo = {
       ...memo,
@@ -1207,6 +1607,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       title: memo.title || '',
       images,
       content,
+      html,
       order: minOrder() - 1,
       useCount: 0,
       lastUsedAt: null,
@@ -1216,8 +1617,10 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     }
     state.memos.push(copy)
     repo.saveMemo(copy)
-    // 复制像素数据到新槽，否则副本加载不到图
+    // 旧图的像素（还在旧槽存储里）要复制到新槽，否则副本加载不到图；
+    // 已在文件存储里的图元数据带同一份哈希，副本直接共用那个文件
     for (const [oldId, newId] of slotMapping) {
+      if (memo.images?.find((img) => img.id === oldId)?.sha256) continue
       const url = memoImage(oldId)
       if (url) {
         repo.saveImage(newId, url)
@@ -1249,6 +1652,16 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     }
   }
 
+  /** 从单条备忘摘除一个标签（列表 tag chip 上的删除钮）；标签不存在时静默忽略。 */
+  function removeMemoTag(id: string, tag: string): void {
+    const memo = state.memos.find((m) => m.id === id)
+    if (!memo) return
+    const next = memo.tags.filter((t) => t !== tag)
+    if (next.length === memo.tags.length) return
+    memo.tags = next
+    persistQuiet(memo)
+  }
+
   /** 批量物理删除（多选模式）；快照 + 撤销（图片数据尽量随撤销还原）。 */
   function batchDelete(ids: string[]): void {
     const targets = ids
@@ -1269,6 +1682,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     if (state.selectionId && !state.memos.some((m) => m.id === state.selectionId)) {
       state.selectionId = visibleMemos.value[0]?.id ?? null
     }
+    // 数据增删：其他分组的快照也可能引用被删条目，一并作废
+    clearFilterSnapshots()
+    pruneKbState()
     toast(t('toasts.batchDeleted', { count: targets.length }), {
       kind: 'info',
       actionLabel: t('toasts.undo'),
@@ -1319,13 +1735,12 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     else for (const m of vis) state.batchSelection.add(m.id)
   }
 
-  /** 批量移动到分组后退出多选。 */
+  /** 批量移动到分组后保持多选（可继续其他批量操作）。 */
   function batchMoveToGroup(groupId: string | null): void {
     const ids = [...state.batchSelection]
     if (ids.length === 0) return
     snapshotBeforeBulk('batch-move')
     moveToGroup(ids, groupId)
-    toggleBatchMode(false)
     toast(t('toasts.saved'), { kind: 'success', duration: 1200 })
   }
 
@@ -1433,6 +1848,11 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.showGroupManager = open
   }
 
+  /** 顶栏「更多」下拉菜单开关（状态在 store，Esc 优先关菜单而不是退出插件）。 */
+  function setToolbarMenuOpen(open: boolean): void {
+    state.showToolbarMenu = open
+  }
+
   // ---------- 设置 ----------
 
   function updateSetting<K extends keyof Settings>(key: K, value: Settings[K]): void {
@@ -1525,19 +1945,219 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     }
   }
 
-  // ---------- 敏感遮罩 ----------
+  // ---------- 敏感标记的临时展开 ----------
 
+  /** 展开/收起某条目里的全部敏感片段（只影响本次列表停留，不改数据、不落盘）。 */
   function toggleReveal(id: string): void {
     if (state.revealSensitive.has(id)) state.revealSensitive.delete(id)
     else state.revealSensitive.add(id)
   }
 
+  // ---------- 展开/收起与片段导航 ----------
+
+  /** 该条目是否处于展开态（键盘 + / - 与鼠标点击共用同一集合）。 */
+  function isKbExpanded(id: string): boolean {
+    return state.expandedIds.has(id)
+  }
+
+  /**
+   * 鼠标路径的展开/收起开关（MemoItem 点击标题行 / 摘要区 / 折叠钮 / 缩略图首击）。
+   * 与键盘路径写同一集合：分组快照（filterKbSnapshots）对两条路径一并生效。
+   */
+  function toggleExpanded(id: string): void {
+    if (state.expandedIds.has(id)) state.expandedIds.delete(id)
+    else state.expandedIds.add(id)
+  }
+
+  /**
+   * +：选中条目的键盘展开。已展开则进入片段导航（下钻，高亮第一个可复制内容）。
+   * 可展开性以行内展开钮（expand-toggle 仅可展开条目渲染）或完整模式判定；
+   * 不可展开给出提示但仍算消费按键。下钻扫描要等展开 DOM 渲染完成（nextTick）。
+   */
+  async function kbExpand(): Promise<boolean> {
+    const memo = selectedMemo.value
+    if (!memo) return false
+    const row = document.querySelector<HTMLElement>(`.row[data-memo-id="${memo.id}"]`)
+    const expandable =
+      state.settings.listMode === 'full' || row?.querySelector<HTMLElement>('.expand-toggle') !== null
+    if (!expandable) {
+      toast(t('toasts.nothingToExpand'), { kind: 'info', duration: 1400 })
+      return true
+    }
+    if (state.snippetNav?.memoId === memo.id) return true // 已在导航中：+ 无进一步动作
+    state.expandedIds.add(memo.id)
+    // 等展开内容渲染完成再扫描可复制片段，决定是否直接下钻
+    await nextTick()
+    const fresh = document.querySelector<HTMLElement>(`.row[data-memo-id="${memo.id}"]`)
+    if (fresh && fresh.querySelectorAll('[data-copyable]').length > 0) {
+      state.snippetNav = { memoId: memo.id, index: 0 }
+    }
+    return true
+  }
+
+  /**
+   * -：收起。片段导航中先退回条目级（保留展开）；已在条目级则收起并清除导航。
+   * 键盘展开集与导航状态同步清理；视图切换/列表刷新时的兜底清理见 pruneKbState。
+   */
+  function kbCollapse(): boolean {
+    const nav = state.snippetNav
+    if (nav) {
+      state.snippetNav = null
+      return true
+    }
+    const memo = selectedMemo.value
+    if (!memo) return false
+    state.expandedIds.delete(memo.id)
+    return true
+  }
+
+  /**
+   * 片段导航移动（↑↓←→ / Home / End）：只在导航中且高亮条目仍可见时生效。
+   * 返回 true 表示按键已消费（调用方不再移动条目选中）。
+   */
+  function kbSnippetMove(delta: 1 | -1 | 'first' | 'last'): boolean {
+    const nav = state.snippetNav
+    if (!nav) return false
+    // 高亮条目不在当前可见列表（搜索词变化/分组切换）：导航失效，就地退出
+    if (!visibleMemos.value.some((m) => m.id === nav.memoId)) {
+      state.snippetNav = null
+      return false
+    }
+    const row = document.querySelector<HTMLElement>(`.row[data-memo-id="${nav.memoId}"]`)
+    const count = row?.querySelectorAll<HTMLElement>('[data-copyable]').length ?? 0
+    if (count === 0) {
+      state.snippetNav = null
+      return false
+    }
+    if (delta === 'first') nav.index = 0
+    else if (delta === 'last') nav.index = count - 1
+    else nav.index = (nav.index + delta + count) % count
+    return true
+  }
+
+  /**
+   * 回车：片段导航中高亮片段的粘贴/复制（copyOnly 由调用方按 ⇧ 判定传入）；
+   * 不在导航中返回 false，调用方走原有整条粘贴语义。
+   */
+  async function kbSnippetActivate(copyOnly: boolean): Promise<boolean> {
+    const nav = state.snippetNav
+    if (!nav) return false
+    const row = document.querySelector<HTMLElement>(`.row[data-memo-id="${nav.memoId}"]`)
+    const el = row?.querySelectorAll<HTMLElement>('[data-copyable]')[nav.index] ?? null
+    if (!el) {
+      state.snippetNav = null
+      return false
+    }
+    const kind = el.getAttribute('data-copyable') === 'image' ? 'image' : 'text'
+    const payload = kind === 'image' ? (el.dataset.copyImage ?? '') : (el.dataset.copyText ?? '')
+    if (!payload) return false
+    if (copyOnly) {
+      // 仅复制：文本走剪贴板；图片复制图片本体
+      if (kind === 'image') {
+        const dataUrl = memoImage(payload)
+        if (!dataUrl) {
+          toast(t('toasts.imageMissing'), { kind: 'error' })
+          return true
+        }
+        const ok = await platform.copyImage(dataUrl)
+        toast(ok ? t('toasts.imageCopied') : t('toasts.pasteFailed'), { kind: ok ? 'success' : 'error' })
+      } else {
+        const ok = await platform.copyText(payload)
+        toast(ok ? t('toasts.copied') : t('toasts.pasteFailed'), { kind: ok ? 'success' : 'error' })
+      }
+      return true
+    }
+    if (kind === 'image') await pasteImageSlot(payload)
+    else await pasteSnippet(payload)
+    return true
+  }
+
+  /** 就地失效片段导航（高亮位漂移/条目不可见等渲染层兜底；不动展开集）。 */
+  function kbSnippetReset(): void {
+    state.snippetNav = null
+  }
+
+  /** 列表数据变化后清理失效的键盘展开集与导航（条目被删/被过滤时）。 */
+  function pruneKbState(): void {
+    const ids = new Set(visibleMemos.value.map((m) => m.id))
+    for (const id of state.expandedIds) {
+      if (!ids.has(id)) state.expandedIds.delete(id)
+    }
+    if (state.snippetNav && !ids.has(state.snippetNav.memoId)) state.snippetNav = null
+  }
+
   // ---------- 条目右键菜单 ----------
 
-  /** 打开条目右键菜单（顺带选中该条目）。 */
-  function openContextMenu(x: number, y: number, memoId: string): void {
-    state.contextMenu = { x, y, memoId }
+  /** 打开条目右键菜单；选中文本时将文本快照交给菜单，避免菜单焦点切换丢失浏览器选区。 */
+  function openContextMenu(x: number, y: number, memoId: string, selectedText?: string, markedHit?: { text: string; marks: string[]; isCode?: boolean }): void {
+    state.contextMenu = { x, y, memoId, selectedText, markedHit }
     state.selectionId = memoId
+  }
+
+  /**
+   * 将选中文字复制、添加或移除富文本标记，并持久化到对应备忘；标记操作仅支持同一文本节点中完整命中的选区。
+   * remove-code（取消快捷复制——拆掉行内代码壳）要求命中整个 code 元素：代码内容按纯文本存，
+   * 不能在内部局部拆壳，也不能在内部加任何标记。
+   */
+  async function applyTextSelection(memoId: string, selectedText: string, action: 'copy' | 'quick' | 'secret' | 'bold' | 'underline' | 'strike' | 'remove-quick' | 'remove-secret' | 'remove-bold' | 'remove-underline' | 'remove-strike' | 'remove-code'): Promise<void> {
+    const text = selectedText
+    if (!text.trim()) return
+    if (action === 'copy') {
+      const ok = await platform.copyText(text)
+      toast(ok ? t('toasts.copied') : t('toasts.pasteFailed'), { kind: ok ? 'success' : 'error', duration: 1400 })
+      return
+    }
+    const memo = state.memos.find((item) => item.id === memoId)
+    if (!memo) return
+    const nodes = memo.html ? parseRich(memo.html) : plainToRich(memo.content)
+    const removing = action.startsWith('remove-')
+    const mark = removing ? action.slice('remove-'.length) : action
+    const tag = mark === 'bold' ? 'strong' : mark === 'underline' ? 'u' : mark === 'strike' ? 's' : 'span'
+    const attrs = mark === 'secret' ? { class: SECRET_CLASS } : mark === 'quick' ? { class: 'sm-quick-copy' } : undefined
+    let replaced = false
+    const isTargetMark = (node: RichNode): boolean => {
+      if (node.t !== 'el') return false
+      if (mark === 'code') return node.tag === 'code'
+      if (mark === 'bold') return node.tag === 'strong'
+      if (mark === 'underline') return node.tag === 'u'
+      if (mark === 'strike') return node.tag === 's'
+      return node.tag === 'span' && node.attrs?.class === (mark === 'quick' ? 'sm-quick-copy' : SECRET_CLASS)
+    }
+    const textOf = (list: RichNode[]): string => list.map((node) => node.t === 'text' ? node.v : textOf(node.children)).join('')
+    const wrapMatches = (list: RichNode[]): RichNode[] => {
+      const out: RichNode[] = []
+      for (const node of list) {
+        // 拆代码壳只走元素命中（整个 code 原文相等才拆），文本节点分支不参与
+        if (node.t === 'text' && !replaced && !(removing && mark === 'code')) {
+          const index = node.v.indexOf(text)
+          if (index >= 0) {
+            if (index) out.push({ t: 'text', v: node.v.slice(0, index) })
+            if (!removing) out.push({ t: 'el', tag, attrs, children: [{ t: 'text', v: text }] })
+            else out.push({ t: 'text', v: text })
+            if (index + text.length < node.v.length) out.push({ t: 'text', v: node.v.slice(index + text.length) })
+            replaced = true
+            continue
+          }
+        }
+        if (node.t === 'el' && !replaced && node.tag !== 'pre' && (node.tag !== 'code' || removing)) {
+          if (removing && isTargetMark(node) && textOf(node.children) === text) {
+            out.push(...node.children)
+            replaced = true
+          } else out.push({ ...node, children: wrapMatches(node.children) })
+        } else out.push(node)
+      }
+      return out
+    }
+    const changed = wrapMatches(nodes)
+    if (!replaced) {
+      toast(t('richEditor.selectionNotFound'), { kind: 'error', duration: 1800 })
+      return
+    }
+    memo.content = richToPlain(changed)
+    memo.html = isRichFormatted(changed) ? richToHtml(changed) : undefined
+    memo.updatedAt = Date.now()
+    persistQuiet(memo)
+    toast(t('toasts.saved'), { kind: 'success', duration: 1200 })
   }
 
   /** 打开智能复制命中片段的右键菜单（复制 / 忽略这条 / 此类型不再识别）。 */
@@ -1725,6 +2345,16 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     return state.filter.startsWith('group:') ? state.filter.slice('group:'.length) : null
   }
 
+  /**
+   * 规划一次导入（合并 / 覆盖共用）：图片文件不随数据库同步，换设备或重装后本机可能只有元数据、
+   * 没有像素——这样的条目即使内容没变，也要借导入文件携带的像素把图补回来。
+   */
+  function planIncomingImport(payload: ExportPayload, strategy: 'merge' | 'overwrite') {
+    return planImport(state.memos, state.groups, payload, strategy, () => newMemoId(), {
+      hasLocalPixels: (image) => repo.loadImageBytes(image) !== null
+    })
+  }
+
   async function importFromFile(kind: 'json' | 'text'): Promise<void> {
     const file = await platform.files.pickAndReadText(
       kind === 'json' ? ['json'] : ['txt', 'md', 'csv', 'yml', 'yaml']
@@ -1745,7 +2375,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       return
     }
     lastImportPayload.value = parsed.payload
-    importPlan.value = planImport(state.memos, state.groups, parsed.payload, 'merge', () => newMemoId())
+    importPlan.value = planIncomingImport(parsed.payload, 'merge')
   }
 
   /** 备忘快贴插件在宿主数据库中的命名空间名。 */
@@ -1783,7 +2413,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       return
     }
     lastImportPayload.value = result.payload
-    importPlan.value = planImport(state.memos, state.groups, result.payload, 'merge', () => newMemoId())
+    importPlan.value = planIncomingImport(result.payload, 'merge')
     if (result.missingImages > 0 || result.skippedDocs > 0) {
       toast(
         t('toasts.mqpPartial', { images: result.missingImages, skipped: result.skippedDocs }),
@@ -1818,7 +2448,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
         tags: entry.tags,
         keyword: entry.keyword,
         pinned: false,
-        sensitive: false,
         order: minOrder() - 1,
         useCount: 0,
         lastUsedAt: null,
@@ -1837,7 +2466,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   function setImportStrategy(strategy: 'merge' | 'overwrite'): void {
     const payload = lastImportPayload.value
     if (!payload) return
-    importPlan.value = planImport(state.memos, state.groups, payload, strategy, () => newMemoId())
+    importPlan.value = planIncomingImport(payload, strategy)
   }
 
   function applyImport(): void {
@@ -1853,8 +2482,13 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     }
     state.groups = [...state.groups, ...plan.groupsToAdd]
     repo.saveGroups(state.groups)
-    // 导入图片的尺寸元数据先解析好（纯文件头读取），随条目一并落库
+    const incoming = [...plan.memosToAdd, ...plan.memosToUpdate]
+    // 导入图片：尺寸元数据先解析好（纯文件头读取）；像素优先落文件存储并把哈希补进元数据，
+    // 条目随后带着完整元数据落库；文件存储不可用时回退旧槽存储（保存条目之后再写）
     const incomingDims = new Map<string, { width: number; height: number; bytes: number }>()
+    const legacyPixels: Array<{ slotId: string; dataUrl: string }> = []
+    // 元数据被补了文件哈希的既有条目（不在新增/更新名单里，要单独重新落库）
+    const touched: Memo[] = []
     for (const item of plan.imagesToSave) {
       if (incomingDims.has(item.slotId)) continue
       const parsed = parseDataUrl(item.dataUrl)
@@ -1862,8 +2496,35 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       const bytes = base64ToBytes(parsed.base64)
       const dims = imageDimensions(bytes)
       if (dims) incomingDims.set(item.slotId, { ...dims, bytes: bytes.length })
+      // 槽的元数据一般在新增/更新的条目里；内容没变的本地条目也可能要补图
+      //（换设备后图片文件不在了，靠导入文件里携带的像素补回，见 planImport 的 hasLocalPixels）
+      let owner: Memo | undefined
+      let image: MemoImage | undefined
+      for (const memo of incoming) {
+        image = memo.images?.find((x) => x.id === item.slotId)
+        if (image) {
+          owner = memo
+          break
+        }
+      }
+      if (!image) {
+        for (const memo of state.memos) {
+          image = memo.images?.find((x) => x.id === item.slotId)
+          if (image) {
+            owner = memo
+            break
+          }
+        }
+      }
+      const stored = image ? repo.storeImageBytes(bytes, parsed.mime) : null
+      if (image && stored) {
+        image.sha256 = stored.sha256
+        image.mime = stored.mime
+        if (owner && !incoming.includes(owner)) touched.push(owner)
+      } else {
+        legacyPixels.push({ slotId: item.slotId, dataUrl: item.dataUrl })
+      }
     }
-    const incoming = [...plan.memosToAdd, ...plan.memosToUpdate]
     for (const memo of incoming) {
       for (const image of memo.images ?? []) {
         if (image.width && image.height && image.bytes) continue
@@ -1879,8 +2540,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       else state.memos.push(memo)
       repo.saveMemo(memo)
     }
-    // 恢复图片像素数据（槽 ID 已按计划重分配，与正文标记对齐）
-    for (const item of plan.imagesToSave) {
+    for (const memo of touched) repo.saveMemo(memo)
+    // 回退旧槽存储的像素落盘（槽 ID 已按计划重分配，与正文标记对齐）
+    for (const item of legacyPixels) {
       if (repo.saveImage(item.slotId, item.dataUrl)) cacheImage(item.slotId, item.dataUrl)
     }
     // 导入文件携带设置时套用（偏好随数据迁移）
@@ -1895,6 +2557,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     )
     importPlan.value = null
     lastImportPayload.value = null
+    // 导入改变条目集合：分组快照作废（当前键盘状态 prune 兜底）
+    clearFilterSnapshots()
+    pruneKbState()
     reconcileKeywordFeatures()
   }
 
@@ -1929,6 +2594,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.groups = backup.groups.map((g) => ({ ...g }))
     repo.saveGroups(state.groups)
     for (const memo of state.memos) repo.saveMemo(memo)
+    // 恢复备份改变条目集合：分组快照作废
+    clearFilterSnapshots()
+    pruneKbState()
     reconcileKeywordFeatures()
     state.selectionId = state.memos[0]?.id ?? null
     toast(t('toasts.backupRestored', { count: backup.memos.length }), { kind: 'success' })
@@ -1939,6 +2607,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     void state.backupAt
     return repo.loadBackup()?.truncated ?? false
   })
+
+  /** 图片目录（数据页展示用）；宿主没有图片文件存储时为 null，运行期内不会变化。 */
+  const imageDir = computed(() => repo.imageStoreDir())
 
   // ---------- 动态触发词 ----------
 
@@ -2027,6 +2698,9 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.contextMenu = null
     state.batchMode = false
     state.batchSelection.clear()
+    // 键盘展开与片段导航同样不复位到上次会话
+    state.expandedIds.clear()
+    state.snippetNav = null
     // 图片拖拽/粘贴入口：载荷为 base64 或 dataURL
     if (action.code === 'snap-memo-save-img') {
       const dataUrl = normalizeImagePayload(action.payload)
@@ -2065,11 +2739,16 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     }
     // 主入口：若存在近期草稿则恢复
     if (state.enterCount > 1) tryRestoreDraft()
+    // 插件隐藏期间数据可能被其他入口修改：reload 后旧快照不可信，作废
+    clearFilterSnapshots()
     state.view = 'list'
   }
 
   /** 插件隐藏/退出：编辑器草稿保存。 */
   function handleOut(): void {
+    // 退出时清掉键帽与待粘贴登记：插件隐藏后收不到修饰键的 keyup，残留会在下次进入时闪一下
+    state.quickKeysVisible = false
+    state.pendingQuickPaste = null
     saveDraft()
   }
 
@@ -2094,7 +2773,8 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       activeMemos,
       batchGroupOptions,
       allTags,
-      backupTruncated
+      backupTruncated,
+      imageDir
     },
     actions: {
       init,
@@ -2110,16 +2790,30 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       patchEditor,
       setEditorMeta,
       closeEditorMeta,
+      setEditorPop,
+      setEditorLocked,
       cycleFilter,
       setFilter,
       switchView,
       backToPrevious,
       requestConfirm,
+      requestMultiConfirm,
       resolveConfirm,
+      runConfirmAction,
       toggleHelp,
+      startTour,
+      nextTourStep,
+      prevTourStep,
+      endTour,
       pasteMemo,
       pasteSelected,
-      quickPaste,
+      pasteSnippet,
+      pasteImageSlot,
+      quickPasteMemo,
+      queueQuickPaste,
+      flushQuickPaste,
+      cancelQuickPaste,
+      setQuickKeysVisible,
       copyMemo,
       memoImage,
       memoImageDisplay,
@@ -2145,6 +2839,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       duplicateMemo,
       moveToGroup,
       addTags,
+      removeMemoTag,
       batchDelete,
       toggleBatchMode,
       toggleBatchSelection,
@@ -2160,6 +2855,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       deleteGroup,
       reorderGroup,
       setGroupManagerOpen,
+      setToolbarMenuOpen,
       updateSetting,
       patchSmartCopySettings,
       toggleSmartCopyType,
@@ -2167,7 +2863,16 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       requestSmartLlm,
       clearUsage,
       toggleReveal,
+      isKbExpanded,
+      toggleExpanded,
+      kbExpand,
+      kbCollapse,
+      kbSnippetMove,
+      kbSnippetActivate,
+      kbSnippetReset,
+      pruneKbState,
       openContextMenu,
+      applyTextSelection,
       openSmartMatchMenu,
       closeContextMenu,
       applyTheme,

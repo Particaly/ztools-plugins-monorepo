@@ -298,7 +298,7 @@ onBeforeUnmount(() => {
   width: 100%;
   min-height: 32px;
   padding: 3px 6px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
   cursor: text;
@@ -375,7 +375,7 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   padding: 4px;
   background: var(--sm-surface);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-m);
   box-shadow: var(--sm-shadow-2);
   transform-origin: top center;

@@ -1,28 +1,30 @@
 <script setup lang="ts">
 /**
  * 应用内确认对话框（替代原生 window.confirm——宿主 WebView 可能禁用原生对话框）。
- * 状态在 store（confirm），键盘路由在 App（Esc 取消 / Enter 确认）；打开时自动聚焦确定按钮。
+ * 两种形态：单动作（确定/取消）与多动作（按 store 下发的 actions 顺序渲染动作按钮，
+ * 点任意动作即执行并关闭，多动作形态没有独立的「确定」按钮）。
+ * 状态在 store（confirm），键盘路由在 App（Esc 取消 / Enter 确认）；打开时自动聚焦首个动作按钮。
  */
 import { nextTick, onMounted, ref, watch } from 'vue'
 import type { AppStore } from '../store/appStore'
 import { t } from '../i18n/zh-CN'
 
 const props = defineProps<{ store: AppStore }>()
-const okRef = ref<HTMLButtonElement | null>(null)
+const firstActionRef = ref<HTMLButtonElement | null>(null)
 
-async function focusOk(): Promise<void> {
+async function focusFirst(): Promise<void> {
   await nextTick()
-  okRef.value?.focus()
+  firstActionRef.value?.focus()
 }
 
 onMounted(() => {
-  void focusOk()
+  void focusFirst()
 })
 
 watch(
   () => props.store.state.confirm,
   (c) => {
-    if (c) void focusOk()
+    if (c) void focusFirst()
   }
 )
 </script>
@@ -32,11 +34,27 @@ watch(
     <div v-if="store.state.confirm" class="modal-mask" @click.self="store.actions.resolveConfirm(false)">
       <div class="modal" role="alertdialog" aria-modal="true" :aria-label="t('confirm.title')">
         <p class="confirm-text">{{ store.state.confirm.text }}</p>
-        <div class="modal-foot">
+        <!-- 多动作形态：actions 存在时按序渲染动作按钮（无确定/取消），点动作即执行并关闭 -->
+        <div v-if="store.state.confirm.actions?.length" class="modal-foot">
+          <button
+            v-for="(a, i) in store.state.confirm.actions"
+            :key="a.label"
+            :ref="i === 0 ? (el) => (firstActionRef = el as HTMLButtonElement) : undefined"
+            class="sm-btn"
+            :class="a.danger ? 'danger' : 'primary'"
+            @click="store.actions.runConfirmAction(i)"
+          >
+            {{ a.label }}
+          </button>
+          <span class="spacer" />
+          <button class="sm-btn" @click="store.actions.resolveConfirm(false)">{{ t('confirm.cancel') }}</button>
+        </div>
+        <!-- 单动作形态：取消 + 确定（确定按 danger 决定主/危险样式） -->
+        <div v-else class="modal-foot">
           <span class="spacer" />
           <button class="sm-btn" @click="store.actions.resolveConfirm(false)">{{ t('confirm.cancel') }}</button>
           <button
-            ref="okRef"
+            ref="firstActionRef"
             class="sm-btn"
             :class="store.state.confirm.danger ? 'danger' : 'primary'"
             @click="store.actions.resolveConfirm(true)"
@@ -63,7 +81,7 @@ watch(
 .modal {
   width: 360px;
   background: var(--sm-surface);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-l);
   box-shadow: var(--sm-shadow-2);
   padding: 16px 20px;
@@ -82,6 +100,7 @@ watch(
 .modal-foot {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .spacer {

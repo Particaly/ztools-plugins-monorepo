@@ -732,6 +732,48 @@ export function createZtoolsPlatform(): PlatformApi {
         }
       }
     },
+    get imageFiles() {
+      const api = z()
+      const p = preload()
+      if (
+        !api ||
+        typeof api.getPath !== 'function' ||
+        !p ||
+        typeof p.writeStoredImage !== 'function' ||
+        typeof p.readStoredImage !== 'function' ||
+        typeof p.removeStoredImage !== 'function' ||
+        typeof p.listStoredImages !== 'function'
+      ) {
+        return null
+      }
+      // pluginData（插件独立数据目录）尚未收录进 ztools-api-types 1.0.3，宿主实际支持，这里放宽取名；
+      // 宿主未提供时退回 userData。snap-memo/images 子目录：pluginData 若为多插件共用根也不与其他插件冲突
+      const getPathLoose = api as unknown as { getPath(name: string): string }
+      const base = safe(() => getPathLoose.getPath('pluginData'), '') || safe(() => api.getPath('userData'), '')
+      if (!base) return null
+      const dir = `${base.replace(/[\\/]+$/, '')}/snap-memo/images`
+      return {
+        dir,
+        put(bytes: Uint8Array, mime: string) {
+          try {
+            const stored = p.writeStoredImage(dir, bytes, mime)
+            return { hash: stored.hash, mime: stored.mime }
+          } catch (e) {
+            console.error('[snap-memo] 写入图片文件失败', e)
+            return null
+          }
+        },
+        get(hash: string) {
+          return safe(() => p.readStoredImage(dir, hash), null)
+        },
+        remove(hash: string) {
+          return safe(() => p.removeStoredImage(dir, hash), false)
+        },
+        list() {
+          return safe(() => p.listStoredImages(dir), [])
+        }
+      }
+    },
     kv: {
       getItem<T>(key: string) {
         const api = z()
@@ -854,6 +896,14 @@ export function createZtoolsPlatform(): PlatformApi {
     notify(body) {
       const api = z()
       if (api && typeof api.showNotification === 'function') safe(() => api.showNotification(body), undefined)
+    },
+    openExternal(url) {
+      const api = z()
+      if (!api || typeof api.shellOpenExternal !== 'function') return false
+      return safe(() => {
+        api.shellOpenExternal(url)
+        return true
+      }, false)
     },
     isDark() {
       const api = z()

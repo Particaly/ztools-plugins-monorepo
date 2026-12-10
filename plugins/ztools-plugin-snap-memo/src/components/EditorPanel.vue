@@ -4,28 +4,26 @@
  * 标题为点击进入编辑的下划线输入（占位标题展示，Enter 跳正文、Esc 还原、失焦提交），
  * 分组/标签/触发词以各自展示形态（色点分组名 / #标签 / 虚线徽标）跟在标题后，
  * 点击分别弹出 EditorMetaDialog 单独设置（修改即时写回表单，落库仍走「保存」）；
- * 正文为图文混排编辑器（MixedEditor）：图片以行内方式与文字混排，工具栏插入图片文件、
- * Ctrl/⌘+V 直接粘贴图片、拖入图片文件即插入光标处，退格整图删除，⌘/Ctrl+Tab 缩进；
+ * 正文为富文本编辑器（RichEditor）：段落 / 标题 / 引用 / 列表、行内格式、代码块、表格与行内图片；
+ * 图片在编辑器里与文字混排，工具栏插入图片文件、Ctrl/⌘+V 粘贴图片、拖入图片文件即插入光标处；
+ * 粘贴带格式的网页内容保留格式，其余按纯文本；⌘/Ctrl+Tab 缩进；
  * 触发词冲突在弹窗内实时提示；重复内容提示（文字或图片指纹，可跳转已有条目）；
  * Mod+Enter 保存、Esc 取消（脏状态先确认）。
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
+import { platform } from '../platform'
 import { resolveTemplate } from '../core/placeholders'
 import { fnv1aHash } from '../core/image'
 import { stripImageTokens, uniqueImageIds } from '../core/inlineImage'
-import MixedEditor from './MixedEditor.vue'
+import RichEditor from './RichEditor.vue'
 import EditorMetaDialog from './EditorMetaDialog.vue'
 import Icon from './Icon.vue'
 import { t } from '../i18n/zh-CN'
 
 const props = defineProps<{ store: AppStore }>()
 
-const modLabel = platform.isMac ? '⌘' : 'Ctrl'
-
-const editorRef = ref<InstanceType<typeof MixedEditor> | null>(null)
-const showMono = ref(false)
+const editorRef = ref<InstanceType<typeof RichEditor> | null>(null)
 const keywordAvailable = computed(() => platform.features !== null)
 
 const editor = computed(() => props.store.state.editor)
@@ -235,7 +233,7 @@ function onHeadKeydown(e: KeyboardEvent): void {
   stepRowFocus(e, headRef.value)
 }
 
-/** 底行方向键导航：←/→ 在 置顶/敏感/取消/保存 间切换，↑ 回正文编辑器。 */
+/** 底行方向键导航：←/→ 在取消/保存间切换，↑ 回正文编辑器。 */
 function onToggleRowKeydown(e: KeyboardEvent): void {
   if (e.isComposing || e.keyCode === 229) return
   if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
@@ -265,7 +263,7 @@ let draftTimer: ReturnType<typeof setTimeout> | null = null
 watch(
   () =>
     editor.value
-      ? [editor.value.title, editor.value.content, editor.value.tagsText, editor.value.keyword, editor.value.groupId]
+      ? [editor.value.title, editor.value.content, editor.value.html, editor.value.tagsText, editor.value.keyword, editor.value.groupId]
       : null,
   () => {
     if (draftTimer) clearTimeout(draftTimer)
@@ -340,15 +338,6 @@ watch(
       <button class="sm-icon-btn" :title="t('editor.insertImage')" :aria-label="t('editor.insertImage')" @click="pickImage">
         <Icon name="image" />
       </button>
-      <button
-        class="sm-icon-btn"
-        :class="{ active: showMono }"
-        :title="t('editor.monoMode')"
-        :aria-label="t('editor.monoMode')"
-        @click="showMono = !showMono"
-      >
-        <Icon name="code" />
-      </button>
       <button class="sm-icon-btn" :title="t('editor.cancel')" :aria-label="t('editor.cancel')" @click="store.actions.closeEditor()">
         <Icon name="close" />
       </button>
@@ -356,13 +345,15 @@ watch(
 
     <div class="editor-body">
       <div class="field-row grow">
-        <div class="content-col" :class="{ mono: showMono }">
-          <MixedEditor
+        <div class="content-col">
+          <RichEditor
             ref="editorRef"
             v-model="editor.content"
+            v-model:html="editor.html"
             :image-sources="imageSources"
             :stage-image="onStageImage"
             :placeholder="t('editor.contentMixed')"
+            :store="store"
           />
         </div>
         <!-- 占位符解析预览与重复警告：出现/消失淡入淡出 -->
@@ -374,16 +365,6 @@ watch(
         </Transition>
       </div>
 
-      <div class="editor-hint">
-        <span class="kbd">{{ modLabel }}V</span>
-        <span>{{ t('editor.imageHintPaste') }}</span>
-        <span class="hint-sep">·</span>
-        <span>{{ t('editor.imageHintDrop') }}</span>
-        <span class="hint-sep">·</span>
-        <span class="kbd">{{ modLabel }}Tab</span>
-        <span>{{ t('editor.imageHintIndent') }}</span>
-      </div>
-
       <Transition name="fade">
         <div v-if="duplicate" class="dup-warning">
           <Icon name="shield" :size="13" />
@@ -393,32 +374,9 @@ watch(
       </Transition>
 
       <div ref="toggleRowRef" class="toggle-row" @keydown="onToggleRowKeydown">
-        <label class="toggle">
-          <button
-            class="sm-switch"
-            :class="{ on: editor.pinned }"
-            role="switch"
-            :aria-checked="editor.pinned"
-            @click="editor.pinned = !editor.pinned"
-          />
-          <span>{{ t('editor.pinned') }}</span>
-        </label>
-        <label class="toggle">
-          <button
-            class="sm-switch"
-            :class="{ on: editor.sensitive }"
-            role="switch"
-            :aria-checked="editor.sensitive"
-            @click="editor.sensitive = !editor.sensitive"
-          />
-          <span>{{ t('editor.sensitive') }}</span>
-        </label>
         <span class="spacer" />
         <button class="sm-btn" @click="store.actions.closeEditor()">{{ t('editor.cancel') }}</button>
-        <button class="sm-btn primary" @click="store.actions.saveEditor()">
-          {{ t('editor.save') }}
-          <span class="kbd">{{ modLabel }}↵</span>
-        </button>
+        <button class="sm-btn primary" @click="store.actions.saveEditor()">{{ t('editor.save') }}</button>
       </div>
     </div>
 
@@ -511,7 +469,7 @@ watch(
   gap: 5px;
   max-width: 130px;
   padding: 3px 8px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
   font-size: var(--sm-font-xs);
@@ -575,16 +533,12 @@ watch(
   min-height: 140px;
 }
 
+/* 正文列：富文本编辑器（工具栏 + 编辑区）撑满整列 */
 .content-col {
   flex: 1;
+  min-width: 0;
   display: flex;
   min-height: 0;
-}
-
-/* 等宽模式（代码片段）：编辑器字体切换 */
-.content-col.mono :deep(.mxed) {
-  font-family: var(--sm-font-mono);
-  font-size: 0.92em;
 }
 
 .editor-hint {

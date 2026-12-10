@@ -5,6 +5,8 @@ import { platform } from './platform'
 import './styles/theme.css'
 import 'overlayscrollbars/overlayscrollbars.css'
 import './styles/base.css'
+import './styles/skins.css'
+import './styles/rich.css'
 
 /**
  * 入口：挂载应用 + 全局错误兜底。

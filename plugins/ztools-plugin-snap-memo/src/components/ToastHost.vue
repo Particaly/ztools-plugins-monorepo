@@ -53,7 +53,7 @@ function dismiss(id: number): void {
   padding: 8px 12px;
   border-radius: var(--sm-radius-m);
   background: var(--sm-surface);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   box-shadow: var(--sm-shadow-2);
   font-size: var(--sm-font-s);
   cursor: pointer;

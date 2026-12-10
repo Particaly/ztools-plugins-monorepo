@@ -4,6 +4,7 @@ import {
   buildSearchEntry,
   clearSearchEntryCache,
   getCachedSearchEntry,
+  hasDirectHit,
   highlightRanges,
   parseQuery,
   searchMemos,
@@ -25,7 +26,6 @@ function makeMemo(partial: Partial<Memo>): Memo {
     groupId: null,
     tags: [],
     pinned: false,
-    sensitive: false,
     order: 0,
     useCount: 0,
     lastUsedAt: null,
@@ -252,6 +252,25 @@ describe('highlightRanges', () => {
 
   it('无命中返回空', () => {
     expect(highlightRanges('abc', 'zzz')).toEqual([])
+  })
+})
+
+describe('hasDirectHit（高亮前置判断）', () => {
+  it('普通词 / 中文 / 全角归一都算命中', () => {
+    expect(hasDirectHit('会议纪要：下周三评审', '评审')).toBe(true)
+    expect(hasDirectHit('Hello world', 'WORLD')).toBe(true)
+    expect(hasDirectHit('QQ群 123', 'ｑｑ')).toBe(true)
+  })
+
+  it('引号短语按连续包含判断', () => {
+    expect(hasDirectHit('West Lake Park', '"west lake"')).toBe(true)
+    expect(hasDirectHit('West Park Lake', '"west lake"')).toBe(false)
+  })
+
+  it('过滤前缀与排除词不参与（不是匹配词）', () => {
+    expect(hasDirectHit('随便什么', '#标签')).toBe(false)
+    expect(hasDirectHit('随便什么', '-排除')).toBe(false)
+    expect(hasDirectHit('随便什么', '')).toBe(false)
   })
 })
 

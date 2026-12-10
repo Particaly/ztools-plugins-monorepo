@@ -1,14 +1,18 @@
 <script setup lang="ts">
 /**
  * 条目右键菜单：跟随右键位置弹出，自动避开视口边缘。
- * 常规条目：复制 / 编辑 / 置顶(取消置顶) / 创建副本 / 删除，敏感条目附显示/隐藏敏感内容；
+ * 常规条目：复制 / 编辑 / 置顶(取消置顶) / 创建副本 / 删除，含敏感标记的条目附显示/隐藏敏感内容；
  * 智能复制命中片段（smartMatch）：复制 / 忽略这条 / 此类型不再识别。
+ * 选中文本：复制 + 行内标记切换（已启用的显示「取消 X」，未启用的显示「设为 X」）；
+ * 未选中但右键点中已标记片段（markedHit，含行内代码 / 快捷复制 / 敏感 / 加粗 / 下划线 / 删除线）：
+ * 复制片段 + 对当前启用的每一项标记各给一条「取消 X」。
  * 键盘可用：打开后聚焦第一项，↑↓ 移动、回车执行（Menu / ⇧+F10 可从选中条目唤起）；
  * 点击外部、滚轮或 Esc 关闭（Esc 由 App 全局路由处理）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
+import { hasSecretMark, parseRich, type RichNode } from '../core/richContent'
 import { SMART_COPY_TYPE_LABEL_KEY } from '../core/smartCopy/types'
 import type { SmartMatch } from '../core/smartCopy/types'
 import Icon from './Icon.vue'
@@ -17,7 +21,7 @@ import { t } from '../i18n/zh-CN'
 const props = defineProps<{ store: AppStore }>()
 
 /** 菜单可用图标（与 Icon.vue 内置名称对应；.vue 模块 shim 无命名导出，故本地声明）。 */
-type MenuIcon = 'copy' | 'edit' | 'pin' | 'copy-plus' | 'trash' | 'eye' | 'eye-off' | 'close' | 'ban'
+type MenuIcon = 'copy' | 'edit' | 'pin' | 'copy-plus' | 'trash' | 'eye' | 'eye-off' | 'close' | 'ban' | 'bold' | 'underline' | 'strike'
 
 interface MenuItem {
   key: string
@@ -36,6 +40,34 @@ const memo = computed(() => {
 })
 
 const revealed = computed(() => (memo.value ? props.store.state.revealSensitive.has(memo.value.id) : false))
+
+/** 可切换的行内标记类型（与 applyTextSelection 的动作名一致）。 */
+type TextMark = 'quick' | 'secret' | 'bold' | 'underline' | 'strike'
+
+/** 将右键点到的纯文本定位到富文本树中，判断其所在片段当前启用的行内标记。
+ *  递归进入所有元素子树（行内 code / span 等）：文字被元素包裹时同样要能命中，
+ *  否则 code 片段等会因找不到文本而拿不到已标记状态，菜单永远显示不出「取消」。 */
+function marksAtSelection(nodes: RichNode[], text: string, active: Set<string> = new Set()): Set<string> | null {
+  for (const node of nodes) {
+    if (node.t === 'text') {
+      if (node.v.includes(text)) return active
+      continue
+    }
+    const next = new Set(active)
+    if (node.tag === 'strong') next.add('bold')
+    if (node.tag === 'u') next.add('underline')
+    if (node.tag === 's') next.add('strike')
+    if (node.tag === 'em') next.add('italic')
+    if (node.tag === 'span') {
+      const classes = node.attrs?.class?.split(/\s+/) ?? []
+      if (classes.includes('sm-quick-copy')) next.add('quick')
+      if (classes.includes('sm-secret')) next.add('secret')
+    }
+    const found = marksAtSelection(node.children, text, next)
+    if (found) return found
+  }
+  return null
+}
 
 /** 智能命中片段复制：与下划线点击复制同一提示路径。 */
 async function copySmartMatch(match: SmartMatch): Promise<void> {
@@ -72,6 +104,48 @@ const items = computed<MenuItem[]>(() => {
   }
   const m = memo.value
   if (!m) return []
+  const selectedText = cm.value?.selectedText
+  if (selectedText) {
+    const marks = marksAtSelection(parseRich(m.html ?? m.content), selectedText) ?? new Set<string>()
+    const selectionAction = (mark: 'quick' | 'secret' | 'bold' | 'underline' | 'strike') =>
+      () => void props.store.actions.applyTextSelection(m.id, selectedText, marks.has(mark) ? `remove-${mark}` : mark)
+    return [
+      { key: 'selection-copy', label: t('menu.copySelection'), icon: 'copy', run: () => void props.store.actions.applyTextSelection(m.id, selectedText, 'copy') },
+      { key: 'selection-quick', label: marks.has('quick') ? t('menu.quickSelectionOff') : t('menu.quickSelection'), icon: 'copy-plus', run: selectionAction('quick') },
+      { key: 'selection-secret', label: marks.has('secret') ? t('menu.formatOff', { format: t('richEditor.secret') }) : t('richEditor.secret'), icon: 'eye-off', run: selectionAction('secret') },
+      { key: 'selection-bold', label: marks.has('bold') ? t('menu.formatOff', { format: t('richEditor.bold') }) : t('richEditor.bold'), icon: 'bold', run: selectionAction('bold') },
+      { key: 'selection-underline', label: marks.has('underline') ? t('menu.formatOff', { format: t('richEditor.underline') }) : t('richEditor.underline'), icon: 'underline', run: selectionAction('underline') },
+      { key: 'selection-strike', label: marks.has('strike') ? t('menu.formatOff', { format: t('richEditor.strike') }) : t('richEditor.strike'), icon: 'strike', run: selectionAction('strike') }
+    ]
+  }
+  // 未选中文本但右键点中已标记片段（含行内代码——它本身就是快捷复制对象）：
+  // 复制片段 + 对当前启用的每一项标记给「取消 X」入口
+  const hit = cm.value?.markedHit
+  if (hit && (hit.marks.length > 0 || hit.isCode)) {
+    const items: MenuItem[] = [
+      { key: 'marked-copy', label: t('menu.copySelection'), icon: 'copy', run: () => void props.store.actions.applyTextSelection(m.id, hit.text, 'copy') }
+    ]
+    // 代码 chip：取消快捷复制 = 拆掉行内代码壳（applyTextSelection 的 remove-code，须命中整个 code 原文）
+    if (hit.isCode) {
+      items.push({ key: 'marked-off-code', label: t('menu.quickSelectionOff'), icon: 'close', run: () => void props.store.actions.applyTextSelection(m.id, hit.text, 'remove-code') })
+    }
+    // 其余标记按 AST 判定（marksAtSelection 已进 code 子树）；DOM 判定拿不到（如敏感片段经 SecretSpan 渲染丢失类名）时以 DOM 侧兜底
+    const astMarks = marksAtSelection(parseRich(m.html ?? m.content), hit.text)
+    const domMarks = new Set<TextMark>(hit.marks as TextMark[])
+    const effective = astMarks ?? domMarks
+    const cancelLabel = (mark: TextMark): string =>
+      mark === 'quick'
+        ? t('menu.quickSelectionOff')
+        : t('menu.formatOff', { format: mark === 'secret' ? t('richEditor.secret') : mark === 'bold' ? t('richEditor.bold') : mark === 'underline' ? t('richEditor.underline') : t('richEditor.strike') })
+    const cancelIcon = (mark: TextMark): MenuIcon =>
+      mark === 'quick' ? 'copy-plus' : mark === 'secret' ? 'eye-off' : mark === 'bold' ? 'bold' : mark === 'underline' ? 'underline' : 'strike'
+    for (const mark of ['quick', 'secret', 'bold', 'underline', 'strike'] as const) {
+      if (effective.has(mark)) {
+        items.push({ key: `marked-off-${mark}`, label: cancelLabel(mark), icon: cancelIcon(mark), run: () => void props.store.actions.applyTextSelection(m.id, hit.text, `remove-${mark}`) })
+      }
+    }
+    return items
+  }
   const list: MenuItem[] = [
     { key: 'copy', label: t('menu.copy'), icon: 'copy', run: () => void props.store.actions.copyMemo(m) },
     { key: 'edit', label: t('menu.edit'), icon: 'edit', run: () => props.store.actions.editMemo(m.id) },
@@ -83,7 +157,7 @@ const items = computed<MenuItem[]>(() => {
     },
     { key: 'duplicate', label: t('menu.duplicate'), icon: 'copy-plus', run: () => props.store.actions.duplicateMemo(m.id) }
   ]
-  if (m.sensitive) {
+  if (hasSecretMark(m.html)) {
     list.push({
       key: 'reveal',
       label: revealed.value ? t('menu.mask') : t('menu.reveal'),
@@ -191,7 +265,7 @@ onBeforeUnmount(() => {
   min-width: 150px;
   padding: 4px;
   background: var(--sm-surface);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-m);
   box-shadow: var(--sm-shadow-2);
   display: flex;

@@ -160,7 +160,6 @@ export function convertMemoQuickPaste(dump: MqpDump, options: MqpConvertOptions 
       groupId: null,
       tags,
       pinned: pinned.has(`collect/${ts}`),
-      sensitive: false,
       order: -(index + 1),
       useCount: usageStat?.count ?? 0,
       lastUsedAt: usageStat?.useAt ?? null,

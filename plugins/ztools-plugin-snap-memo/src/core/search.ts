@@ -287,6 +287,20 @@ export function sortNoQuery(memos: Memo[], sortBy: SortBy, now: number = Date.no
 }
 
 /**
+ * 快速判定：原文里是否出现任一普通词 / 引号短语（不建下标映射，不做拼音）。
+ * 用于「值不值得再做高亮切片」的前置判断——列表里每张图的识别文字都可能很长，
+ * 逐字符建映射只为确认没命中很浪费。
+ */
+export function hasDirectHit(text: string, query: string): boolean {
+  if (!text) return false
+  const { tokens, phrases } = parseQuery(query)
+  const needles = [...tokens, ...phrases].filter(Boolean)
+  if (needles.length === 0) return false
+  const normalized = normalizeText(text)
+  return needles.some((needle) => normalized.includes(needle))
+}
+
+/**
  * 计算原文中的命中高亮区间 [start, end)（半开）。
  * 只处理普通 token 与引号短语（拼音命中的拼音无法映射回汉字位置，不做高亮）。
  * 匹配在与检索一致的 NFKC 归一视图上进行，并映射回原文下标（全角→半角高亮不再丢失）。

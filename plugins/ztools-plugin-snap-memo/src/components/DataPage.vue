@@ -2,9 +2,10 @@
 /**
  * 导入导出页：JSON（全部/当前分组）、Markdown、CSV 导出；JSON / 文本（CSV·MD·Espanso）导入
  * （带合并/覆盖策略与数量预览，覆盖导入需二次确认）；自动备份的查看与恢复
- * （备份被截断时先警示再恢复）。
+ * （备份被截断时先警示再恢复）；数据存放说明（文字在数据库、图片在插件数据目录）。
  */
 import { computed } from 'vue'
+import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
 import Icon from './Icon.vue'
 import { t } from '../i18n/zh-CN'
@@ -12,6 +13,9 @@ import { t } from '../i18n/zh-CN'
 const props = defineProps<{ store: AppStore }>()
 
 const plan = computed(() => props.store.importPlan.value)
+
+/** 图片目录（宿主没有图片文件存储时为 null，改用「存数据库附件」的说明）。 */
+const imageDir = computed(() => props.store.computed.imageDir.value)
 
 const backupTimeText = computed(() => {
   const ts = props.store.state.backupAt
@@ -51,18 +55,37 @@ function applyImport(): void {
   props.store.actions.applyImport()
 }
 
+/**
+ * 恢复备份的图片提示：图片走文件存储时，快照内条目的图片恢复后仍在（文件不随条目删除）；
+ * 图片还存在数据库里的场合（宿主没有图片文件存储），条目一删像素即丢。
+ */
+const imageLostWarn = computed(() =>
+  t(imageDir.value ? 'dataPage.backupImagesLostWarn' : 'dataPage.backupImagesLostWarnLegacy')
+)
+
 /** 恢复备份：备份被截断过时先警示。 */
 function restoreBackup(): void {
   const doRestore = () => props.store.actions.restoreBackup()
   if (backupTruncated.value) {
     props.store.actions.requestConfirm(
-      `${t('dataPage.backupTruncatedWarn')}\n${t('dataPage.backupImagesLostWarn')}`,
+      `${t('dataPage.backupTruncatedWarn')}\n${imageLostWarn.value}`,
       doRestore,
       { danger: true }
     )
     return
   }
   doRestore()
+}
+
+/** 把图片目录路径复制到剪贴板（到文件管理器里定位用）。 */
+async function copyImageDir(): Promise<void> {
+  const dir = imageDir.value
+  if (!dir) return
+  const ok = await platform.copyText(dir)
+  props.store.actions.toast(t(ok ? 'toasts.pathCopied' : 'toasts.copyFailed'), {
+    kind: ok ? 'success' : 'error',
+    duration: 1400
+  })
 }
 </script>
 
@@ -142,6 +165,22 @@ function restoreBackup(): void {
       </p>
       <button class="sm-btn" @click="restoreBackup">{{ t('dataPage.backupRestore') }}</button>
     </div>
+
+    <div class="block">
+      <h3>{{ t('dataPage.storageTitle') }}</h3>
+      <p class="hint-text">{{ t('dataPage.storageText') }}</p>
+      <p class="hint-text">{{ t('dataPage.storageImages') }}</p>
+      <template v-if="imageDir">
+        <div class="storage-path">
+          <span class="storage-label">{{ t('dataPage.storagePath') }}</span>
+          <code class="storage-dir selectable" :title="imageDir">{{ imageDir }}</code>
+          <button class="sm-btn small" @click="copyImageDir">{{ t('dataPage.storageCopyPath') }}</button>
+        </div>
+      </template>
+      <p v-else class="hint-text">
+        <span class="warn-text">{{ t('dataPage.storageUnavailable') }}</span>
+      </p>
+    </div>
   </section>
 </template>
 
@@ -185,7 +224,7 @@ function restoreBackup(): void {
 }
 
 .import-preview {
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-m);
   padding: 12px;
   display: flex;
@@ -215,6 +254,32 @@ function restoreBackup(): void {
   color: var(--sm-text-3);
   line-height: 1.6;
   max-width: 620px;
+}
+
+/* 图片目录：路径等宽展示、可选中复制，超长时尾部省略（悬停看全路径） */
+.storage-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 620px;
+  font-size: var(--sm-font-xs);
+  color: var(--sm-text-3);
+}
+
+.storage-dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 2px 6px;
+  border: var(--sm-control-border-w) solid var(--sm-border);
+  border-radius: var(--sm-radius-s);
+  background: var(--sm-surface-2);
+  font-family: var(--sm-font-mono);
+  font-size: var(--sm-font-xs);
+  color: var(--sm-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: ltr;
 }
 
 .warn-text {

@@ -39,10 +39,26 @@ const publishJson = { ...pluginJson }
 delete publishJson.development
 
 // 重建发布目录：先清空再拷贝，避免历史 hash 产物无限累积（旧版曾积累 5MB 死文件）
-rmSync(RELEASE, { recursive: true, force: true })
+// Windows 上刚写完的文件句柄（杀软/索引器扫描新文件）可能让整目录 trash 偶发失败：
+// 回退到逐文件删除，都走同一个安全删除 shim（回收站），不绕过。
+try {
+  rmSync(RELEASE, { recursive: true, force: true })
+} catch {
+  fallbackRemove(RELEASE)
+}
 cpSync(DIST, RELEASE, { recursive: true })
 writeFileSync(join(RELEASE, 'plugin.json'), JSON.stringify(publishJson, null, 2) + '\n', 'utf8')
 cpSync(fileURLToPath(new URL('../src/assets/logo.svg', import.meta.url)), join(RELEASE, 'logo.svg'))
+
+/** 整目录删除失败时的兜底：先删光里面的文件再删目录，任何文件删不掉才抛错。 */
+function fallbackRemove(dir) {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name)
+    if (statSync(p).isDirectory()) fallbackRemove(p)
+    else rmSync(p, { force: true })
+  }
+  rmSync(dir, { recursive: true, force: true })
+}
 
 const files = readdirSync(DIST)
 console.log(`[finalize] dist 文件数: ${files.length}，总计 ${(totalSize(DIST) / 1024).toFixed(1)} KB`)

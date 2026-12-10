@@ -2,14 +2,17 @@
  * 导入 / 导出（纯函数）。
  * JSON 格式带 app 标识与 schemaVersion；合并策略按“ID 相同 → 内容比对（本地较新则保留本地），ID 不同 → 内容去重”。
  * 图片像素以 dataURL 形式放在 images 字段（图片槽 ID → dataURL，与 memos[].images 对齐）随 JSON 导出；
- * 新增条目重分配 memoId 时槽 ID 一并重分配并改写正文图片标记。设置随 settings 字段导出。
+ * 新增条目重分配 memoId 时槽 ID 一并重分配并改写正文图片标记（纯文本 content 与富文本 html 两份）。设置随 settings 字段导出。
+ * 富文本正文（memos[].html）随条目导出；Markdown / CSV 导出只用纯文本投影 content（不带格式）。
  * 文本导入支持：本应用导出的 CSV / Markdown（往返自洽）、纯文本（空行分段）、Espanso YAML；
  * JSON 导入支持：本应用导出、Alfred / 通用 snippets JSON（数组元素含 snippet/text/replace 字段）。
  */
 import { CURRENT_SCHEMA_VERSION } from './migration'
 import { sanitizeGroup, sanitizeMemo, sanitizeSettings } from './sanitize'
+import { hasSecretMark } from './richContent'
 import { IMAGE_MAX_BYTES, type Group, type Memo, type MemoImage, type Settings } from './types'
 import { IMG_TOKEN_RE, replaceImageTokenIds, stripImageTokens } from './inlineImage'
+import { replaceRichImageSlots } from './richContent'
 
 export interface ExportPayload {
   app: 'snap-memo'
@@ -152,7 +155,6 @@ function snippetsToPayload(entries: SnippetEntry[], now: number = Date.now()): E
       tags: [] as string[],
       keyword: e.keyword,
       pinned: false,
-      sensitive: false,
       order: i,
       useCount: 0,
       lastUsedAt: null,
@@ -164,10 +166,10 @@ function snippetsToPayload(entries: SnippetEntry[], now: number = Date.now()): E
 
 // ---------- 导入计划 ----------
 
-/** 内容指纹：标题 + 正文 + 图片哈希集合 + 标签/分组/触发词/置顶，用于不同 ID 间的重复检测。 */
+/** 内容指纹：标题 + 正文（纯文本投影与富文本）+ 图片哈希集合 + 标签/分组/触发词/置顶，用于不同 ID 间的重复检测。 */
 export function contentKey(
   memo: Pick<Memo, 'title' | 'content' | 'tags' | 'pinned'> &
-    Partial<Pick<Memo, 'imageHash' | 'groupId' | 'keyword'>> & { images?: MemoImage[] }
+    Partial<Pick<Memo, 'html' | 'imageHash' | 'groupId' | 'keyword'>> & { images?: MemoImage[] }
 ): string {
   const hashes =
     memo.images && memo.images.length > 0
@@ -179,6 +181,7 @@ export function contentKey(
   return [
     memo.title.trim(),
     memo.content.replace(/\r\n/g, '\n').trim(),
+    (memo.html ?? '').replace(/\r\n/g, '\n').trim(),
     hashes,
     [...memo.tags].sort().join('|'),
     memo.groupId ?? '',
@@ -199,8 +202,21 @@ export interface ImportPlan {
   settingsToApply: Settings | null
   groupsToAdd: Group[]
   groupRenameCount: number
-  /** 导入后需要落盘的图片数据（槽 ID 已按计划重分配，与 memos 的 content/images 对齐）。 */
+  /**
+   * 导入后需要落盘的图片数据（槽 ID 已按计划重分配，与 memos 的 content/images 对齐）。
+   * 内容没变但本机缺像素的既有条目也在其中（见 planImport 的 hasLocalPixels）。
+   */
   imagesToSave: Array<{ slotId: string; dataUrl: string }>
+}
+
+/** planImport 的可选入参。 */
+export interface PlanImportOptions {
+  /**
+   * 本机是否已有这张图的像素（文件存储或旧槽）。传入后，ID 相同、内容也相同的条目若本机缺像素
+   * （换设备/重装后图片文件不在了），会借导入文件携带的像素把图补回来——否则这类条目按「无变化」跳过，图永远补不上。
+   * 缺省视为本机像素齐全。
+   */
+  hasLocalPixels?: (image: MemoImage) => boolean
 }
 
 /** 备注里引用的槽中携带像素数据的映射（槽 ID → dataURL）。 */
@@ -210,7 +226,7 @@ function carriedSlots(memo: Memo, incomingImages: Record<string, string>): strin
 }
 
 /**
- * 新增条目的槽 ID 重分配：随 memoId 一起换新 ID，同步改写正文标记与 images 元数据，
+ * 新增条目的槽 ID 重分配：随 memoId 一起换新 ID，同步改写正文标记（纯文本与富文本）与 images 元数据，
  * 返回重分配后的条目与需要落盘的像素对（新槽 ID → dataURL）。
  * 无像素数据的槽保持原 ID（元数据仍导入，渲染为「图片已丢失」占位）。
  */
@@ -228,19 +244,22 @@ function remapMemoSlots(
     return { ...img, id: nextId }
   })
   const pixels = [...mapping].map(([oldId, nextId]) => ({ slotId: nextId, dataUrl: incomingImages[oldId]! }))
-  return { memo: { ...memo, images, content: replaceImageTokenIds(memo.content, mapping) }, pixels }
+  const html = memo.html ? replaceRichImageSlots(memo.html, mapping) : memo.html
+  return { memo: { ...memo, images, content: replaceImageTokenIds(memo.content, mapping), html }, pixels }
 }
 
 /**
  * 生成导入计划（不修改现有数据），供 UI 展示“新增 n / 更新 n / 跳过 n”预览。
  * @param idAllocator 为 ID 冲突的新增项分配新 ID（传入保持可测试性）
+ * @param opts 见 PlanImportOptions
  */
 export function planImport(
   existingMemos: Memo[],
   existingGroups: Group[],
   incoming: ExportPayload,
   strategy: 'merge' | 'overwrite',
-  idAllocator: () => string
+  idAllocator: () => string,
+  opts: PlanImportOptions = {}
 ): ImportPlan {
   if (strategy === 'overwrite') {
     return planOverwrite(existingMemos, existingGroups, incoming, idAllocator)
@@ -278,6 +297,12 @@ export function planImport(
     if (local) {
       if (contentKey(local) === contentKey(memo)) {
         plan.memosUnchanged.push(local)
+        // 内容没变但本机缺像素：借导入文件把图补回来（槽 ID 不变，直接按本地条目的槽落盘）
+        for (const img of local.images ?? []) {
+          if (incomingImages[img.id] && opts.hasLocalPixels && !opts.hasLocalPixels(img)) {
+            plan.imagesToSave.push({ slotId: img.id, dataUrl: incomingImages[img.id]! })
+          }
+        }
       } else if (local.updatedAt > memo.updatedAt) {
         // 双端都改过且本地较新：保留本地，静默覆盖会让另一台设备的修改丢失
         plan.memosUnchanged.push(local)
@@ -691,7 +716,7 @@ export function toCsv(memos: Memo[], groups: Group[]): string {
       groupNameOf(m.groupId),
       m.tags.join(' '),
       m.pinned ? '是' : '否',
-      m.sensitive ? '是' : '否',
+      hasSecretMark(m.html) ? '是' : '否',
       new Date(m.createdAt).toISOString(),
       new Date(m.updatedAt).toISOString(),
       m.keyword ?? ''

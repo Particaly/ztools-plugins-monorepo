@@ -68,7 +68,7 @@ function clear(): void {
   margin: 12px 12px 0;
   padding: 0 12px;
   min-height: 36px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-m);
   background: var(--sm-surface);
   flex: none;

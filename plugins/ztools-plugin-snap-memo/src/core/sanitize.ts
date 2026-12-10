@@ -1,13 +1,15 @@
 /**
  * 脏数据容错：从 db 读出的文档逐字段归一化。
  * 目标：任何一条坏数据最多自身被丢弃（返回 null），绝不让整个列表白屏。
- * 长度硬上限：content/ocrText/keyword 超限时截断保留，防止恶意或损坏的导入文件拖垮内存与检索。
+ * 长度硬上限：content/html/ocrText/keyword 超限时截断保留，防止恶意或损坏的导入文件拖垮内存与检索。
  */
 import {
   CONTENT_SANITIZE_MAX_BYTES,
   DEFAULT_SETTINGS,
   MAX_TAG_LEN,
   MAX_TAGS,
+  QUICK_KEY_MODIFIERS,
+  SKINS,
   type Group,
   type Memo,
   type MemoImage,
@@ -16,6 +18,7 @@ import {
 } from './types'
 import { MAX_MEMO_IMAGES, isImageOnlyContent, parseImageTokens } from './inlineImage'
 import { SMART_COPY_TYPES } from './smartCopy/types'
+import { hasSecretMark, parseRich, plainToRich, richToHtml, secretizeText } from './richContent'
 
 /** UTF-8 字节数（与编辑器侧 new Blob().size 口径一致，避免中文内容绕过上限）。 */
 function utf8Bytes(text: string): number {
@@ -59,6 +62,12 @@ function normalizeMime(raw: unknown): string {
   return /^image\/[a-z0-9.+-]+$/i.test(value) ? value.toLowerCase() : 'image/png'
 }
 
+/** 归一化图片文件哈希：只接受 64 位小写十六进制（文件名主体），其余视为旧图（无文件）。 */
+function normalizeSha256(raw: unknown): string | undefined {
+  const value = asString(raw).trim()
+  return /^[0-9a-f]{64}$/.test(value) ? value : undefined
+}
+
 /** 归一化一张内嵌图片；id 缺失返回 null（该图被丢弃）。 */
 function sanitizeMemoImage(raw: unknown): MemoImage | null {
   if (!raw || typeof raw !== 'object') return null
@@ -69,6 +78,7 @@ function sanitizeMemoImage(raw: unknown): MemoImage | null {
     id: id.slice(0, 64),
     mime: normalizeMime(r.mime),
     hash: asString(r.hash).trim().slice(0, 32),
+    sha256: normalizeSha256(r.sha256),
     width: Math.max(0, asInt(r.width, 0)),
     height: Math.max(0, asInt(r.height, 0)),
     bytes: Math.max(0, asInt(r.bytes, 0)),
@@ -125,11 +135,21 @@ export function sanitizeMemo(raw: unknown): Memo | null {
   if (images.length > 0 && parseImageTokens(content).length === 0) {
     content = `{img:${images[0]!.id}}` + (content ? `\n${content}` : '')
   }
+  // 富文本正文只做长度兜底：标签/属性白名单在展示与编辑入口统一归一（core/richContent.ts），
+  // 读取时不逐条解析 HTML，避免拖慢启动
+  let html = clampBytes(asString(r.html).trim(), CONTENT_SANITIZE_MAX_BYTES) || undefined
+  // 旧「整条敏感」结构迁移：早期版本把敏感记在条目上（sensitive: true，整条遮罩），
+  // 现在敏感是行内标记（span.sm-secret）。读到这种旧条目时把正文的全部文字就地包进标记——
+  // 隐藏效果不变，用户之后可以在编辑器里缩小/拆分范围；代码块内的文字不参与（标记在那存不住）。
+  if (asBool(r.sensitive) && !hasSecretMark(html)) {
+    html = richToHtml(secretizeText(html ? parseRich(html) : plainToRich(content)))
+  }
 
   return {
     id,
     title: clampBytes(asString(r.title).trim(), 8 * 1024),
     content,
+    html,
     kind: images.length > 0 && isImageOnlyContent(content) ? 'image' : 'text',
     images: images.length > 0 ? images : undefined,
     // 全部图片识别文字的合并视图（检索/导出/展示共用；逐图明细在 images[].ocrText）
@@ -138,7 +158,6 @@ export function sanitizeMemo(raw: unknown): Memo | null {
     tags,
     keyword: keywordRaw || undefined,
     pinned: asBool(r.pinned),
-    sensitive: asBool(r.sensitive),
     order: asInt(r.order, Number.MAX_SAFE_INTEGER / 2),
     useCount: Math.max(0, asInt(r.useCount, 0)),
     lastUsedAt: asTimestamp(r.lastUsedAt, null),
@@ -176,6 +195,8 @@ export function sanitizeSettings(raw: unknown): Settings {
   const enterAction = asString(r.enterAction)
   const listMode = asString(r.listMode)
   const themeMode = asString(r.themeMode)
+  const skin = asString(r.skin)
+  const quickKeyModifier = asString(r.quickKeyModifier)
   return {
     schemaVersion: asInt(r.schemaVersion, base.schemaVersion),
     enterAction: enterAction === 'copy' ? 'copy' : enterAction === 'paste' ? 'paste' : base.enterAction,
@@ -186,10 +207,16 @@ export function sanitizeSettings(raw: unknown): Settings {
     listMode: listMode === 'full' ? 'full' : listMode === 'brief' ? 'brief' : base.listMode,
     themeMode:
       themeMode === 'light' || themeMode === 'dark' || themeMode === 'system' ? themeMode : base.themeMode,
+    // 旧版设置没有皮肤字段：回退默认石墨；未知皮肤名（降级/手改数据）同样回退，不让界面无样式
+    skin: (SKINS as readonly string[]).includes(skin) ? (skin as Settings['skin']) : base.skin,
+    // 旧版设置没有该字段时回退 Alt；非法值同样回退，避免记忆了一串无效修饰键
+    quickKeyModifier: (QUICK_KEY_MODIFIERS as readonly string[]).includes(quickKeyModifier)
+      ? (quickKeyModifier as Settings['quickKeyModifier'])
+      : base.quickKeyModifier,
     restoreClipboard: asBool(r.restoreClipboard, base.restoreClipboard),
     recordUsage: asBool(r.recordUsage, base.recordUsage),
     imageOcrEnabled: asBool(r.imageOcrEnabled, base.imageOcrEnabled),
-    imageGridView: asBool(r.imageGridView, base.imageGridView),
+    sensitiveCopyable: asBool(r.sensitiveCopyable, base.sensitiveCopyable),
     smartCopy: sanitizeSmartCopy(r.smartCopy)
   }
 }

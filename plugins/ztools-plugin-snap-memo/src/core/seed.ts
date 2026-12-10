@@ -1,5 +1,5 @@
 /**
- * 首次启动的示例数据：5 条备忘 + 3 个分组，覆盖占位符、敏感遮罩、标签、触发词与代码片的演示场景。
+ * 首次启动的示例数据：5 条备忘 + 3 个分组，覆盖占位符、敏感标记、标签、触发词与代码片的演示场景。
  * 用户可整组删除；`sample: true` 的说明在界面上不额外强调，保持克制。
  */
 import { newGroupId, newMemoId } from './id'
@@ -41,40 +41,41 @@ export function buildSeedData(now: number = Date.now()): SeedData {
       groupId: gWork,
       tags: ['模板'],
       keyword: 'zj',
-      pinned: true,
-      sensitive: false
+      pinned: true
     }),
     mk(11, {
       title: '会议延期回复',
       content: '您好，今天的会议需要改期到 {date:MM月DD日} {time:HH点mm分}，给您带来不便敬请谅解。',
       groupId: gWork,
       tags: ['话术'],
-      pinned: false,
-      sensitive: false
+      pinned: false
     }),
     mk(12, {
       title: '示例·测试账号',
-      content: '用户名：demo@example.com\n密码：demo-password-123\n（这是敏感示例，列表中默认遮罩，点击眼睛图标查看）',
+      content:
+        '用户名：demo@example.com\n密码：demo-password-123\n（密码这段被标记为敏感：列表里遮罩显示，点一下即复制明文）',
+      // 敏感是行内标记：只藏住密码那一段，账号与说明照常可读
+      html:
+        '<p>用户名：demo@example.com</p>' +
+        '<p>密码：<span class="sm-secret">demo-password-123</span></p>' +
+        '<p>（密码这段被标记为敏感：列表里遮罩显示，点一下即复制明文）</p>',
       groupId: gAccount,
       tags: ['示例'],
-      pinned: false,
-      sensitive: true
+      pinned: false
     }),
     mk(13, {
       title: '收货地址',
       content: '张三，13800000000，浙江省杭州市西湖区示例路 1 号',
       groupId: gDaily,
       tags: ['地址'],
-      pinned: false,
-      sensitive: false
+      pinned: false
     }),
     mk(14, {
       title: '常用命令（点击代码片即复制）',
       content: '查看状态 `git status`，提交 `git commit -m "msg"`，推送 `git push`',
       groupId: gWork,
       tags: ['命令'],
-      pinned: false,
-      sensitive: false
+      pinned: false
     })
   ]
   return { groups, memos }

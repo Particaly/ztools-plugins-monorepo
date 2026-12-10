@@ -23,8 +23,11 @@
   --sm-text-2: #5a6272;
   --sm-text-3: #6b7382;
   --sm-hover: #f2f4f8;
-  /* 选中态只做轻微 accent 底色，选中标记由左侧 2px 卡签承担 */
-  --sm-selected: color-mix(in srgb, var(--sm-accent) 7%, var(--sm-surface));
+  /* 选中态：整圈描边 + 底色（不再用单侧 2px 卡签）。
+     底色只做轻微 accent 着色，描边把「这一条被选中」说清楚，四角都收口。 */
+  --sm-select-bg: color-mix(in srgb, var(--sm-accent) 7%, var(--sm-surface));
+  --sm-select-border: color-mix(in srgb, var(--sm-accent) 42%, var(--sm-border));
+  --sm-select-shadow: none;
   --sm-danger: #d64541;
   --sm-success: #2f9e68;
   --sm-warning-bg: #fff7e6;
@@ -44,15 +47,35 @@
   --sm-font-ui:
     'Maple Mono', 'Alibaba PuHuiTi 3.0', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-  /* 代码/片段等场景：Maple Mono 优先，系统等宽栈兜底 */
-  --sm-font-mono: 'Maple Mono', 'SF Mono', Menlo, Consolas, 'Courier New', monospace;
+  /* 代码/片段等场景：英文优先 Maple Mono，中文字符由普惠体接管，其余走系统等宽栈 */
+  --sm-font-mono: 'Maple Mono', 'Alibaba PuHuiTi 3.0', 'SF Mono', Menlo, Consolas, 'Courier New', monospace;
 
   --sm-radius-s: 6px;
   --sm-radius-m: 10px;
   --sm-radius-l: 14px;
+  /* 行内小件（键帽、徽标、缩略图角）用的最小圆角 */
+  --sm-radius-xs: 4px;
 
   --sm-shadow-1: 0 1px 2px rgba(20, 24, 34, 0.06);
   --sm-shadow-2: 0 8px 28px rgba(20, 24, 34, 0.14);
+
+  /* ---- 皮肤令牌 ----
+     组件只消费这些令牌，具体取值由 skins.css 按 [data-skin] 覆写：
+     默认石墨是一张 1px 发丝边框、无阴影的安静卡面。
+     皮肤只碰「表面色 / 边框 / 圆角 / 阴影」——字体与强调色不随皮肤变化：
+     字体由 core/fonts.ts 统一注册，强调色来自宿主 --plugin-primary-color。 */
+  /* 卡片（列表条目）边框粗细与线型：手绘皮肤换成 2px 实线，野兽派换成 2px 纯黑 */
+  --sm-card-border-w: 1px;
+  --sm-card-border-style: solid;
+  /* 控件（按钮/输入框/键帽/单选组）边框粗细：野兽派与复古加粗到 2px */
+  --sm-control-border-w: 1px;
+  /* 卡片阴影：野兽派与手绘用零模糊的硬偏移，其余皮肤保持 none（阴影会打破安静） */
+  --sm-card-shadow: none;
+  --sm-card-shadow-hover: none;
+  /* 分组筛选 chip 的激活态（整圈 accent 描边，掺灰避免亮色下过艳） */
+  --sm-chip-active-bg: var(--sm-surface);
+  --sm-chip-active-border: color-mix(in srgb, var(--sm-accent) 45%, var(--sm-border));
+  --sm-chip-active-shadow: none;
 
   /* ---- 动效令牌 · 时长 ---- */
   --sm-dur-instant: 50ms; /* 跟手交互（滚轮缩放、拖拽微跟随） */
@@ -94,7 +117,8 @@
   /* 深色底上的 accent 文字要提亮，和浅色底相反 */
   --sm-accent-text: color-mix(in srgb, var(--sm-accent) 70%, #ffffff);
   --sm-hover: #2b3039;
-  --sm-selected: color-mix(in srgb, var(--sm-accent) 10%, var(--sm-surface));
+  --sm-select-bg: color-mix(in srgb, var(--sm-accent) 12%, var(--sm-surface));
+  --sm-select-border: color-mix(in srgb, var(--sm-accent) 46%, var(--sm-border));
   --sm-danger: #e5695f;
   --sm-success: #4fc98a;
   --sm-warning-bg: #3a3320;

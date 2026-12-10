@@ -29,7 +29,7 @@ function addTag(): void {
 </script>
 
 <template>
-  <!-- 多选模式进出：纯透明度淡入淡出（batch-bar 自带 translateX 定位，预设须无位移） -->
+  <!-- 多选模式进出：纯透明度淡入淡出（batch-bar 用 margin 定位，预设无位移要求满足） -->
   <Transition name="fade">
     <div
       v-if="store.state.batchMode"
@@ -63,10 +63,15 @@ function addTag(): void {
 </template>
 
 <style scoped>
+/* 居中用 margin auto（left/right 双 0 + fit-content）。
+   不能用 translateX(-50%)：transform 会把浮条变成 fixed 后代（SmSelect 弹层）的包含块，
+   弹层的视口坐标被改算到浮条原点，整个掉到页面底部。 */
 .batch-bar {
   position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin: 0 auto;
+  width: fit-content;
   bottom: 44px;
   display: flex;
   align-items: center;
@@ -91,9 +96,13 @@ function addTag(): void {
   width: 120px;
 }
 
+/* 与浮条内 .sm-btn.small / dense 下拉触发器同档：26px 高、13px 字号
+   （.sm-input 基类的 min-height:32px 与默认字号会让输入框高出 6px） */
 .batch-tag {
   width: 96px;
+  min-height: 26px;
   padding: 3px 8px;
+  font-size: var(--sm-font-s);
 }
 
 .spacer {

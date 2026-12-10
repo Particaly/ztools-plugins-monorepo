@@ -6,6 +6,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
+import { quickModifierKeyLabel } from '../core/quickKeys'
 import Icon from './Icon.vue'
 import { t } from '../i18n/zh-CN'
 
@@ -22,21 +23,27 @@ interface HelpRow {
 }
 
 const sections = computed(() => {
-  const sub = (s: string) => s.replaceAll('{mod}', mod)
+  const quickMod = quickModifierKeyLabel(
+    props.store.state.settings.quickKeyModifier,
+    platform.isMac
+  )
+  const sub = (s: string) => s.replaceAll('{mod}', mod).replaceAll('{quickMod}', quickMod)
   return [
     {
       title: t('help.sectionList'),
       rows: [
-        { keys: t('help.rowNav'), desc: t('help.rowNavDesc') },
-        { keys: t('help.rowHomeEnd'), desc: t('help.rowHomeEndDesc') },
-        { keys: t('help.rowPage'), desc: t('help.rowPageDesc') },
-        { keys: t('help.rowEnter'), desc: t('help.rowEnterDesc') },
-        { keys: t('help.rowAltNum'), desc: t('help.rowAltNumDesc') },
-        { keys: t('help.rowTab'), desc: t('help.rowTabDesc') },
-        { keys: t('help.rowSpace'), desc: t('help.rowSpaceDesc') },
-        { keys: t('help.rowDelete'), desc: t('help.rowDeleteDesc') },
-        { keys: t('help.rowAltArrow'), desc: t('help.rowAltArrowDesc') },
-        { keys: t('help.rowMenu'), desc: t('help.rowMenuDesc') }
+        { keys: sub(t('help.rowNav')), desc: sub(t('help.rowNavDesc')) },
+        { keys: sub(t('help.rowExpand')), desc: sub(t('help.rowExpandDesc')) },
+        { keys: sub(t('help.rowDrill')), desc: sub(t('help.rowDrillDesc')) },
+        { keys: sub(t('help.rowHomeEnd')), desc: sub(t('help.rowHomeEndDesc')) },
+        { keys: sub(t('help.rowPage')), desc: sub(t('help.rowPageDesc')) },
+        { keys: sub(t('help.rowEnter')), desc: sub(t('help.rowEnterDesc')) },
+        { keys: sub(t('help.rowQuickNum')), desc: sub(t('help.rowQuickNumDesc')) },
+        { keys: sub(t('help.rowTab')), desc: sub(t('help.rowTabDesc')) },
+        { keys: sub(t('help.rowSpace')), desc: sub(t('help.rowSpaceDesc')) },
+        { keys: sub(t('help.rowDelete')), desc: sub(t('help.rowDeleteDesc')) },
+        { keys: sub(t('help.rowAltArrow')), desc: sub(t('help.rowAltArrowDesc')) },
+        { keys: sub(t('help.rowMenu')), desc: sub(t('help.rowMenuDesc')) }
       ] as HelpRow[],
       showKeysAsKbd: false
     },
@@ -49,7 +56,9 @@ const sections = computed(() => {
         { keys: sub(t('help.rowPin')), desc: t('help.rowPinDesc') },
         { keys: sub(t('help.rowSave')), desc: t('help.rowSaveDesc') },
         { keys: sub(t('help.rowImagePaste')), desc: t('help.rowImagePasteDesc') },
-        { keys: sub(t('help.rowIndent')), desc: t('help.rowIndentDesc') }
+        { keys: sub(t('help.rowBold')), desc: sub(t('help.rowBoldDesc')) },
+        { keys: sub(t('help.rowIndent')), desc: sub(t('help.rowIndentDesc')) },
+        { keys: sub(t('help.rowSecret')), desc: sub(t('help.rowSecretDesc')) }
       ] as HelpRow[],
       showKeysAsKbd: true
     },
@@ -115,6 +124,11 @@ function onMaskKeydown(e: KeyboardEvent): void {
   }
   e.preventDefault()
 }
+
+/** 重播新手引导：startTour 会先关掉本浮层并回到列表页。 */
+function replayTour(): void {
+  props.store.actions.startTour()
+}
 </script>
 
 <template>
@@ -128,6 +142,12 @@ function onMaskKeydown(e: KeyboardEvent): void {
           </button>
         </header>
         <div ref="bodyRef" class="help-body" tabindex="-1">
+          <!-- 引导入口放在正文最上方：不用滚到一长串快捷键末尾才找得到 -->
+          <button class="help-tour" @click="replayTour">
+            <Icon name="bolt" :size="13" />
+            <span>{{ t('tour.replay') }}</span>
+            <Icon name="chevron-right" :size="13" class="help-tour-go" />
+          </button>
           <section v-for="group in sections" :key="group.title" class="help-section">
             <h4>{{ group.title }}</h4>
             <div v-for="row in group.rows" :key="row.keys" class="help-row">
@@ -160,7 +180,7 @@ function onMaskKeydown(e: KeyboardEvent): void {
   width: 460px;
   max-height: 82vh;
   background: var(--sm-surface);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-l);
   box-shadow: var(--sm-shadow-2);
   padding: 16px 20px;
@@ -212,7 +232,7 @@ function onMaskKeydown(e: KeyboardEvent): void {
   align-items: center;
   max-width: 100%;
   padding: 0 6px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-bottom-width: 2px;
   border-radius: 4px;
   background: var(--sm-surface-2);
@@ -239,5 +259,33 @@ function onMaskKeydown(e: KeyboardEvent): void {
   font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
   line-height: 1.6;
+}
+
+/* 重播入口：安静的一行，排在快捷键之前——它是「第一次用」最先需要的动作 */
+.help-tour {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: var(--sm-control-border-w) solid var(--sm-border);
+  border-radius: var(--sm-radius-s);
+  background: var(--sm-surface-2);
+  color: var(--sm-text-2);
+  font-size: var(--sm-font-s);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--sm-dur-fast) var(--sm-ease-out), border-color var(--sm-dur-fast) var(--sm-ease-out),
+    color var(--sm-dur-fast) var(--sm-ease-out);
+}
+
+.help-tour:hover {
+  background: var(--sm-hover);
+  border-color: var(--sm-border-strong);
+  color: var(--sm-text);
+}
+
+.help-tour-go {
+  margin-left: auto;
+  color: var(--sm-text-3);
 }
 </style>

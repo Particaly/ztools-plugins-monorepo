@@ -106,7 +106,7 @@ async function openSystem(): Promise<void> {
   max-width: 100%;
   max-height: 320px;
   border-radius: var(--sm-radius-s);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   cursor: zoom-in;
   opacity: 0;
   transition: opacity var(--sm-dur-base) var(--sm-ease-out);

@@ -6,6 +6,7 @@
 import { computed } from 'vue'
 import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
+import { quickModifierKeyLabel } from '../core/quickKeys'
 import { t } from '../i18n/zh-CN'
 
 const props = defineProps<{ store: AppStore }>()
@@ -22,9 +23,16 @@ const hints = computed<Hint[]>(() => {
     case 'list':
       return [
         { key: '↑↓', label: t('hints.nav') },
+        {
+          key: `${quickModifierKeyLabel(props.store.state.settings.quickKeyModifier, platform.isMac)}+/−`,
+          label: t('hints.expand')
+        },
         { key: '↵', label: t('hints.enter') },
-        { key: '⇧↵', label: t('hints.shiftEnter') },
         { key: 'Tab', label: t('hints.groups') },
+        {
+          key: quickModifierKeyLabel(props.store.state.settings.quickKeyModifier, platform.isMac),
+          label: t('hints.quickPaste')
+        },
         { key: `${mod}+N`, label: t('hints.new') },
         { key: `${mod}+A`, label: t('hints.batch') },
         { key: 'Del', label: t('hints.del') },
@@ -32,7 +40,10 @@ const hints = computed<Hint[]>(() => {
       ]
     case 'editor':
       return [
-        { key: `${mod}↵`, label: t('editor.save') },
+        { key: `${mod}+V`, label: t('editor.imageHintPaste') },
+        { key: '', label: t('editor.imageHintDrop') },
+        { key: 'Tab', label: t('editor.imageHintIndent') },
+        { key: `${mod}+↵`, label: t('editor.save') },
         { key: 'Esc', label: t('hints.close') }
       ]
     default:
@@ -42,11 +53,11 @@ const hints = computed<Hint[]>(() => {
 </script>
 
 <template>
-  <footer class="hint-bar" aria-hidden="true">
+  <footer class="hint-bar" data-tour="hint" aria-hidden="true">
     <!-- 视图切换时提示项淡入淡出 + 平移补位（fade 预设含 move 规则） -->
     <TransitionGroup name="fade">
       <span v-for="hint in hints" :key="hint.key + hint.label" class="hint">
-        <span class="kbd">{{ hint.key }}</span>
+        <span v-if="hint.key" class="kbd">{{ hint.key }}</span>
         <span class="hint-label">{{ hint.label }}</span>
       </span>
     </TransitionGroup>

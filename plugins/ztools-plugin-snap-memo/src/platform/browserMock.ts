@@ -5,9 +5,12 @@
  */
 import type { PlatformApi, PluginEnterAction } from './types'
 import { fitFloatWindowSize } from '../core/floatWindow'
+import { base64ToBytes, bytesToBase64, fnv1aHash, parseDataUrl } from '../core/image'
 
 const LS_DOC_PREFIX = 'snapmemo:doc:'
 const LS_KV_PREFIX = 'snapmemo:kv:'
+/** 图片文件存储（开发态用 localStorage 模拟内容寻址目录：哈希 → dataURL）。 */
+const LS_IMG_PREFIX = 'snapmemo:img:'
 
 /**
  * dataURL → Blob URL（开发态供 window.open 使用）：
@@ -24,6 +27,16 @@ async function dataUrlToBlobUrl(dataUrl: string): Promise<string | null> {
 
 let enterHandler: ((action: PluginEnterAction) => void) | null = null
 let outHandler: (() => void) | null = null
+
+/**
+ * 开发态图片文件哈希：浏览器里没有同步的 SHA-256，用 8 个不同种子的 FNV 拼成同样 64 位的十六进制，
+ * 形状与宿主 preload 的文件名一致（仅开发态自洽，不承担防碰撞职责）。
+ */
+function mockFileHash(text: string): string {
+  let out = ''
+  for (let i = 0; i < 8; i++) out += fnv1aHash(`${i}:${text}`)
+  return out
+}
 
 /** 构建浏览器 mock 实例。 */
 export function createBrowserPlatform(): PlatformApi {
@@ -206,8 +219,41 @@ export function createBrowserPlatform(): PlatformApi {
         return results
       }
     },
-    // 浏览器开发态没有附件 API，repository 会回退把 dataURL 存进 kv
+    // 浏览器开发态没有附件 API：图片一律走下方 imageFiles（localStorage 模拟的文件存储）
     attachments: null,
+    // 开发态图片文件存储：与宿主同一套调用约定（put 返回内容哈希、get/list/remove 按哈希），
+    // 只是把「目录」换成 localStorage；哈希形状见 mockFileHash
+    imageFiles: {
+      dir: 'localStorage（开发态模拟）',
+      put(bytes, mime) {
+        try {
+          const base64 = bytesToBase64(bytes)
+          const hash = mockFileHash(base64)
+          localStorage.setItem(LS_IMG_PREFIX + hash, `data:${mime};base64,${base64}`)
+          return { hash, mime }
+        } catch {
+          return null
+        }
+      },
+      get(hash) {
+        const dataUrl = localStorage.getItem(LS_IMG_PREFIX + hash)
+        const parsed = dataUrl ? parseDataUrl(dataUrl) : null
+        return parsed ? { bytes: base64ToBytes(parsed.base64), mime: parsed.mime } : null
+      },
+      remove(hash) {
+        if (localStorage.getItem(LS_IMG_PREFIX + hash) === null) return false
+        localStorage.removeItem(LS_IMG_PREFIX + hash)
+        return true
+      },
+      list() {
+        const hashes: string[] = []
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i)
+          if (key && key.startsWith(LS_IMG_PREFIX)) hashes.push(key.slice(LS_IMG_PREFIX.length))
+        }
+        return hashes.sort()
+      }
+    },
     kv: {
       getItem<T>(key: string) {
         const raw = localStorage.getItem(LS_KV_PREFIX + key)
@@ -228,6 +274,11 @@ export function createBrowserPlatform(): PlatformApi {
     features: null,
     notify(body) {
       console.info('[mock] notify:', body)
+    },
+    openExternal(url) {
+      // 浏览器开发态：新标签页打开（宿主内交给系统默认浏览器）
+      window.open(url, '_blank', 'noopener,noreferrer')
+      return true
     },
     isDark() {
       return matchMedia('(prefers-color-scheme: dark)').matches

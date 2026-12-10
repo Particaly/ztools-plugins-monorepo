@@ -5,9 +5,7 @@
  * 未渲染行按密度估算，偏移量前缀和驱动窗口计算、滚动定位与拖拽落点；
  * 视口上方高度变化时补偿 scrollTop，避免内容跳动。
  * 排序方式为“手动”且无搜索词时，条目可拖拽排序（拖动左侧 grip）。
- * 「图片」筛选 + 网格视图开启时切换为等尺寸缩略图墙（固定格宽 → 行列算术窗口化），
- * 点击格子直接进入全屏查看（←/→ 翻页）；多选模式自动回落列表行。
- * 可见行（或格子）统一在此触发缩略图预取（store 内限流生成）。
+ * 可见行统一在此触发缩略图预取（store 内限流生成）。
  * 滚动条为 OverlayScrollbars 覆盖式虚拟滚动条（悬浮、自动隐藏、随明暗主题变色）：
  * 真实滚动元素是 OS 在内部创建的 viewport（v2 无 .os-viewport 类，以
  * data-overlayscrollbars-viewport 属性标识），本组件的 scroller ref 指向它。
@@ -16,9 +14,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { OverlayScrollbars } from 'overlayscrollbars'
 import type { AppStore } from '../store/appStore'
 import type { Memo } from '../core/types'
-import { firstImageSlot, stripImageTokens } from '../core/inlineImage'
 import MemoItem from './MemoItem.vue'
 import Icon from './Icon.vue'
+import { scheduleQuickKeysPaint } from '../core/quickKeyBadges'
 import { t } from '../i18n/zh-CN'
 
 const props = defineProps<{ store: AppStore }>()
@@ -30,8 +28,6 @@ const hostEl = ref<HTMLElement | null>(null)
 const scroller = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewportH = ref(420)
-/** 网格几何用的内容区宽度（跟随容器尺寸重算列数）。 */
-const contentW = ref(360)
 
 /** OverlayScrollbars 实例（覆盖式滚动条：悬浮在内容上、停止滚动自动隐藏）。 */
 let osInstance: ReturnType<typeof OverlayScrollbars> | null = null
@@ -40,21 +36,13 @@ const VIRTUAL_THRESHOLD = 300
 const BUFFER = 6
 /** 行间距（px）；与样式里 .row 的下边距保持一致，偏移量按“行高 + 间距”累加。 */
 const ROW_GAP = 8
-/** 网格最小格宽与格间距（px）；列数 = 内容宽 / 最小格宽。 */
-const GRID_MIN_CELL = 132
-const GRID_GAP = 8
 
 const items = computed(() => props.store.computed.visibleMemos.value)
 
 const virtual = computed(() => items.value.length > VIRTUAL_THRESHOLD)
 
-/** 网格墙模式：仅「图片」筛选且设置开启、非多选时生效。 */
-const gridMode = computed(
-  () =>
-    props.store.state.filter === 'images' &&
-    props.store.state.settings.imageGridView &&
-    !props.store.state.batchMode
-)
+/** 快贴修饰键按住态：可复制内容前显示序号键帽（编号由 DOM 顺序生成，见 core/quickKeyBadges）。 */
+const quickKeysVisible = computed(() => props.store.state.quickKeysVisible)
 
 // ---- 动态行高：实测优先、估算兜底 ----
 
@@ -111,88 +99,17 @@ const windowed = computed(() => items.value.slice(range.value.start, range.value
 /** 虚拟模式下的占位总高度；非虚拟模式走文档流，不设总高。 */
 const totalHeight = computed(() => (virtual.value ? offsets.value[items.value.length] : 0))
 
-// ---- 网格墙（等尺寸格子 → 行列算术窗口化，无需行高实测） ----
-
-/** 列数与格宽：按内容宽自适应，最少 2 列；方格（格宽 = 行高）。 */
-const gridGeom = computed(() => {
-  const usable = Math.max(GRID_MIN_CELL, contentW.value)
-  const cols = Math.max(2, Math.floor((usable + GRID_GAP) / (GRID_MIN_CELL + GRID_GAP)))
-  const cell = Math.floor((usable - (cols - 1) * GRID_GAP) / cols)
-  return { cols, cell, rowStep: cell + GRID_GAP }
-})
-
-const totalGridRows = computed(() => Math.ceil(items.value.length / gridGeom.value.cols))
-
-/** 可见格子窗口（含上下各 1 行缓冲）。 */
-const gridWindow = computed(() => {
-  const { rowStep } = gridGeom.value
-  const firstRow = Math.max(0, Math.floor(scrollTop.value / rowStep) - 1)
-  const rowsVisible = Math.ceil(viewportH.value / rowStep) + 2
-  const start = firstRow * gridGeom.value.cols
-  const end = Math.min(items.value.length, start + rowsVisible * gridGeom.value.cols)
-  return { start, end }
-})
-
-const gridCells = computed(() => items.value.slice(gridWindow.value.start, gridWindow.value.end))
-
-const totalGridHeight = computed(() =>
-  gridMode.value ? totalGridRows.value * gridGeom.value.rowStep - GRID_GAP : 0
-)
-
-/** 格子绝对定位（top 按整列表行号计算，start 之前的高度由容器总高占位）。 */
-function cellStyle(absIndex: number): { left: string; top: string; width: string; height: string } {
-  const { cols, cell, rowStep } = gridGeom.value
-  const row = Math.floor(absIndex / cols)
-  const col = absIndex % cols
-  return {
-    left: `${col * (cell + GRID_GAP)}px`,
-    top: `${row * rowStep}px`,
-    width: `${cell}px`,
-    height: `${cell}px`
-  }
-}
-
-/** 格子缩略图源（首图缩略图管线；未就绪渲染占位块）。 */
-function cellSrc(memo: Memo): string {
-  const slot = firstImageSlot(memo)
-  if (!slot) return ''
-  const entry = props.store.state.imageThumbs[slot]
-  return entry?.status === 'ready' ? entry.small : ''
-}
-
-/** 格子悬浮提示：标题 / 备注首行 / OCR 首行。 */
-function cellTitle(memo: Memo): string {
-  const head =
-    memo.title ||
-    stripImageTokens(memo.content).split('\n').find((line) => line.trim()) ||
-    (memo.ocrText ?? '').split('\n')[0]
-  return head.trim() || t('imageMemo')
-}
-
-/** 格子点击：选中并全屏查看（敏感遮罩条目只选中，先揭示再看）。 */
-function onCellClick(memo: Memo): void {
-  props.store.actions.selectMemo(memo.id)
-  if (!(memo.sensitive && !props.store.state.revealSensitive.has(memo.id))) {
-    props.store.actions.openLightboxForMemo(memo.id)
-  }
-}
-
-function onCellContext(e: MouseEvent, memo: Memo): void {
-  e.preventDefault()
-  props.store.actions.openContextMenu(e.clientX, e.clientY, memo.id)
-}
-
 const canDrag = computed(
   () =>
     props.store.state.settings.sortBy === 'manual' &&
     !props.store.state.query.trim() &&
-    props.store.state.filter !== 'recent' &&
-    !props.store.state.batchMode &&
-    !gridMode.value
+    !props.store.state.batchMode
 )
 
 function onScroll(): void {
   scrollTop.value = scroller.value?.scrollTop ?? 0
+  // 虚拟滚动换了渲染窗口：键帽按屏幕顺序重新编号（快贴修饰键按住期间才有开销）
+  if (quickKeysVisible.value) scheduleQuickKeysPaint()
 }
 
 // ---- 行高实测（ResizeObserver）----
@@ -203,12 +120,11 @@ const observer = new ResizeObserver((entries) => {
   for (const entry of entries) onRowResize(entry)
 })
 
-/** 容器尺寸观测：视口高（窗口化共用）与内容宽（网格列数计算）。 */
+/** 容器尺寸观测：视口高（窗口化用）。 */
 const scrollerObserver = new ResizeObserver(() => {
   const el = scroller.value
   if (!el) return
   viewportH.value = el.clientHeight
-  contentW.value = el.clientWidth // 视口无自身边距（宿主 .memo-scroll 的 padding 已把内容区收窄）
 })
 
 /**
@@ -261,7 +177,6 @@ onMounted(() => {
   }
   onScroll()
   viewportH.value = scroller.value?.clientHeight ?? 420
-  contentW.value = (scroller.value?.clientWidth ?? 380) - 20
   if (scroller.value) scrollerObserver.observe(scroller.value)
   syncObservation()
 })
@@ -287,31 +202,34 @@ watch(
   { flush: 'post' }
 )
 
-// 网格 ↔ 列表切换会整棵重挂列表轨道（windowed 不变、上面的 watcher 不触发），
-// 切回列表后补一次重挂观察，避免行高实测与 RO 跟随失效
-watch(gridMode, async (grid) => {
-  if (grid) return
-  await nextTick()
-  syncObservation()
-})
-
-// 可见集合统一预取缩略图（列表行与网格格子共用；store 内幂等 + 限流）
+// 可见集合统一预取缩略图（store 内幂等 + 限流）
 watch(
+  () => windowed.value.map((m) => m.id).join(','),
   () => {
-    const slice = gridMode.value ? gridCells.value : windowed.value
-    return slice.map((m) => m.id).join(',')
-  },
-  () => {
-    const slice = gridMode.value ? gridCells.value : windowed.value
-    for (const memo of slice) props.store.actions.ensureThumb(memo)
+    for (const memo of windowed.value) props.store.actions.ensureThumb(memo)
   },
   { immediate: true }
 )
 
-// 展示模式切换后整棵列表高度重建，回到顶部避免停留在半截行；
-// 切换分组筛选、进出网格视图同样回到顶部
+// 快贴键帽重绘：编号按 DOM 顺序生成，渲染集合或片段内容变化（搜索词、展示模式、滚动窗口）
+// 后必须重新扫描，否则会出现编号错位/重号
 watch(
-  [() => props.store.state.settings.listMode, () => props.store.state.filter, gridMode],
+  () => [
+    quickKeysVisible.value,
+    props.store.state.query,
+    props.store.state.settings.listMode,
+    windowed.value.map((m) => m.id).join(',')
+  ],
+  () => {
+    if (quickKeysVisible.value) scheduleQuickKeysPaint()
+  },
+  { flush: 'post' }
+)
+
+// 展示模式切换后整棵列表高度重建，回到顶部避免停留在半截行；
+// 切换分组筛选同样回到顶部
+watch(
+  [() => props.store.state.settings.listMode, () => props.store.state.filter],
   () => {
     if (scroller.value) scroller.value.scrollTop = 0
     scrollTop.value = 0
@@ -328,7 +246,7 @@ watch(
 
 // 键盘选中自动跟随（方向感知）：移动后条目不在视区内时，向下把条目顶到可视区第一条、
 // 向上让条目贴底；已完整可见则不滚动。非键盘变更（点击/删除回落等 dir=0）保持最小滚动露出。
-// 列表按偏移量定位（行高可变）；网格按行列算术定位
+// 列表按偏移量定位（行高可变）
 watch(
   () => props.store.computed.selectionIndex.value,
   async (idx) => {
@@ -336,15 +254,6 @@ watch(
     const dir = props.store.state.selectionMoveDir
     await nextTick()
     const el = scroller.value
-    if (gridMode.value) {
-      const { cols, rowStep } = gridGeom.value
-      const top = Math.floor(idx / cols) * rowStep
-      const bottom = top + rowStep - GRID_GAP
-      if (top < el.scrollTop || bottom > el.scrollTop + el.clientHeight) {
-        el.scrollTop = dir === -1 ? bottom - el.clientHeight : top
-      }
-      return
-    }
     const top = offsets.value[idx]
     const id = items.value[idx]?.id
     const bottom = top + (id ? (heights.value.get(id) ?? estimate.value) + ROW_GAP : estimate.value)
@@ -356,6 +265,63 @@ watch(
     else if (top < el.scrollTop) el.scrollTop = top
     else el.scrollTop = bottom - el.clientHeight
   }
+)
+
+// ---- 片段导航高亮（键盘下钻：store.snippetNav → 行内 .snippet-focus）----
+// 高亮位是 DOM 坐标（片段由 RichText/SmartCopySpan 等子组件渲染，store 不持有它们），
+// 导航状态变化后 post-flush 扫描行内 [data-copyable] 摆高亮，并保证高亮片段在视区内。
+
+function clearSnippetFocus(): void {
+  for (const el of trackRef.value?.querySelectorAll<HTMLElement>('.snippet-focus') ?? []) {
+    el.classList.remove('snippet-focus')
+  }
+}
+
+watch(
+  // 监听「条目+高亮位」的组合键：kbSnippetMove 就地改 nav.index（对象引用不变），
+  // 只 watch snippetNav 引用收不到片段间移动——getter 内读取 index 才会被深度响应式追踪
+  () => {
+    const nav = props.store.state.snippetNav
+    return nav ? `${nav.memoId}|${nav.index}` : ''
+  },
+  async () => {
+    const nav = props.store.state.snippetNav
+    clearSnippetFocus()
+    if (!nav || nav.index < 0) return
+    await nextTick()
+    const row = trackRef.value?.querySelector<HTMLElement>(`.row[data-memo-id="${nav.memoId}"]`)
+    const target = row?.querySelectorAll<HTMLElement>('[data-copyable]')[nav.index] ?? null
+    // 片段列表发生变化（搜索词/渲染窗口导致编号漂移）：导航就地失效，避免高亮错位
+    if (!target) {
+      props.store.actions.kbSnippetReset()
+      return
+    }
+    target.classList.add('snippet-focus')
+    const clip = hostEl.value?.getBoundingClientRect()
+    const rect = target.getBoundingClientRect()
+    if (clip && (rect.top < clip.top || rect.bottom > clip.bottom)) {
+      target.scrollIntoView({ block: 'nearest' })
+    }
+  },
+  { flush: 'post' }
+)
+
+// 片段导航期间内容重排（窗口移动/高亮条目高度动画）：高亮位可能漂移，按键移动时重摆——
+// 状态本身没变不会触发上面的 watch，这里对渲染窗口与导航条目 ID 变化兜底重扫
+watch(
+  () => [props.store.state.snippetNav?.memoId ?? '', windowed.value.map((m) => m.id).join(',')],
+  async () => {
+    const nav = props.store.state.snippetNav
+    if (!nav || nav.index < 0) return
+    await nextTick()
+    const row = trackRef.value?.querySelector<HTMLElement>(`.row[data-memo-id="${nav.memoId}"]`)
+    const nodes = row?.querySelectorAll<HTMLElement>('[data-copyable]')
+    if (!nodes || nodes.length === 0) return
+    for (const el of nodes) el.classList.remove('snippet-focus')
+    const target = nodes[Math.min(nav.index, nodes.length - 1)]
+    target?.classList.add('snippet-focus')
+  },
+  { flush: 'post' }
 )
 
 // ---- 拖拽排序（pointer 实现，避免 HTML5 DnD 在 Electron 下的怪癖） ----
@@ -434,37 +400,6 @@ async function seedExamples(): Promise<void> {
         </button>
       </template>
     </div>
-    <!-- 网格墙：等尺寸方格（cover 裁切）+ 绝对定位；点击进全屏，右键同列表菜单 -->
-    <div
-      v-else-if="gridMode"
-      class="grid-track"
-      :style="{ height: `${totalGridHeight}px` }"
-      role="listbox"
-      :aria-label="t('a11y.memoList')"
-    >
-      <div
-        v-for="(memo, i) in gridCells"
-        :key="memo.id"
-        class="grid-cell"
-        :class="{ selected: memo.id === store.state.selectionId }"
-        :style="cellStyle(gridWindow.start + i)"
-        :title="cellTitle(memo)"
-        role="option"
-        :aria-selected="memo.id === store.state.selectionId"
-        @click="onCellClick(memo)"
-        @contextmenu="onCellContext($event, memo)"
-      >
-        <img
-          v-if="cellSrc(memo)"
-          class="grid-img"
-          :class="{ masked: memo.sensitive && !store.state.revealSensitive.has(memo.id) }"
-          :src="cellSrc(memo)"
-          alt=""
-          draggable="false"
-        />
-        <div v-else class="grid-skeleton" />
-      </div>
-    </div>
     <div
       v-else
       ref="trackRef"
@@ -478,6 +413,7 @@ async function seedExamples(): Promise<void> {
         v-for="(memo, i) in windowed"
         :key="memo.id"
         :data-memo-id="memo.id"
+        :data-tour="range.start + i === 0 ? 'item' : undefined"
         class="row"
         :class="{ 'is-virtual': virtual, 'drag-target': isDragTarget(range.start + i) }"
         :style="virtual ? { position: 'absolute', top: `${offsets[range.start + i]}px`, left: 0, right: 0 } : {}"
@@ -523,45 +459,6 @@ async function seedExamples(): Promise<void> {
 
 .memo-track.virtual .row {
   margin-bottom: 0;
-}
-
-/* 网格墙轨道与格子 */
-.grid-track {
-  position: relative;
-}
-
-.grid-cell {
-  position: absolute;
-  border-radius: var(--sm-radius-m);
-  border: 1px solid var(--sm-border);
-  background: var(--sm-surface-2);
-  overflow: hidden;
-  cursor: zoom-in;
-  box-shadow: var(--sm-shadow-1);
-}
-
-.grid-cell.selected {
-  border-color: var(--sm-accent);
-  box-shadow: 0 0 0 1px var(--sm-accent);
-}
-
-.grid-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: top;
-  display: block;
-}
-
-.grid-img.masked {
-  filter: blur(12px) saturate(0.7);
-}
-
-.grid-skeleton {
-  width: 100%;
-  height: 100%;
-  background: var(--sm-surface-2);
-  animation: sm-pulse var(--sm-dur-pulse) var(--sm-ease-in-out) infinite;
 }
 
 .empty {

@@ -174,13 +174,34 @@ export interface PlatformApi {
   }
 
   /**
-   * 图片附件存取（宿主 db.postAttachment/getAttachment）；
+   * 图片附件存取（宿主 db.postAttachment/getAttachment）；旧存储路径，仅在新图片缺 pluginData 能力时回退使用。
    * 宿主不支持附件时为 null（调用方回退到 kv 存 dataURL）。
    * docId 为完整文档 ID（附件要求文档已存在）。
    */
   attachments: {
     put(docId: string, mime: string, bytes: Uint8Array): boolean
     get(docId: string): { bytes: Uint8Array; mime: string } | null
+  } | null
+
+  /**
+   * 图片文件存储（内容寻址）：备忘图片像素按内容哈希落盘到宿主 pluginData 目录，不进数据库。
+   * 同一张图只存一份；宿主缺 pluginData / preload 能力时为 null，调用方回退旧的数据库附件存储。
+   */
+  imageFiles: {
+    /** 图片目录绝对路径（数据页展示用）。 */
+    dir: string
+    /**
+     * 写入图片字节，返回内容哈希（小写十六进制）与存储口径的 MIME（按文件头字节判定，
+     * 比调用方给的元数据可靠）；同内容已存在时不重复写入。
+     * 失败（超限 / 磁盘错误 / 哈希被拒）返回 null。
+     */
+    put(bytes: Uint8Array, mime: string): { hash: string; mime: string } | null
+    /** 按哈希读取图片；不存在或读取失败返回 null。 */
+    get(hash: string): { bytes: Uint8Array; mime: string } | null
+    /** 删除哈希对应的图片文件；返回是否确实删除了文件。 */
+    remove(hash: string): boolean
+    /** 目录内全部图片的内容哈希。 */
+    list(): string[]
   } | null
 
   /** 轻量键值（宿主 dbStorage / 浏览器 localStorage）。 */
@@ -209,6 +230,12 @@ export interface PlatformApi {
 
   /** 系统通知（页面可能已被隐藏时使用）。 */
   notify(body: string): void
+
+  /**
+   * 用系统默认浏览器打开外部链接（富文本里的链接；插件窗口内不导航）。
+   * 返回宿主调用是否成功。
+   */
+  openExternal(url: string): boolean
 
   /**
    * 应用字体（中文普体 3.0 + 英文 Maple Mono）本地缓存：见 core/fonts.ts。

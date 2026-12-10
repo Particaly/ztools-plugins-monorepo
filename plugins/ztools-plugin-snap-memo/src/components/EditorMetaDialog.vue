@@ -188,7 +188,7 @@ function onKeywordKeydown(e: KeyboardEvent): void {
   max-height: 70vh;
   overflow: auto;
   background: var(--sm-surface);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-l);
   box-shadow: var(--sm-shadow-2);
   padding: 14px 16px;

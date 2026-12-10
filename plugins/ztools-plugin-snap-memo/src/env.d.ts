@@ -49,6 +49,22 @@ interface SnapMemoPreload {
    */
   writeTempImage(dataUrl: string): string
   /**
+   * 备忘图片文件存储（内容寻址，不进数据库）：把图片字节写入 dir，文件名由 preload 生成
+   * （`<SHA-256>.<ext>`，扩展名按文件头魔数推断），同内容已存在时不重复写入；
+   * 上限 8MB；失败抛带中文信息的 Error。dir 须为绝对路径（渲染层取宿主 pluginData 拼出）。
+   */
+  writeStoredImage(
+    dir: string,
+    bytes: Uint8Array,
+    mime: string
+  ): { hash: string; mime: string; bytes: number }
+  /** 按内容哈希读取图片（依次探测白名单扩展名）；不存在或读取失败返回 null。 */
+  readStoredImage(dir: string, hash: string): { bytes: Uint8Array; mime: string } | null
+  /** 删除内容哈希对应的图片文件；返回是否确实删除了文件。 */
+  removeStoredImage(dir: string, hash: string): boolean
+  /** 列出 dir 内全部图片的内容哈希（目录不存在 / 非图片形状的文件一律忽略）。 */
+  listStoredImages(dir: string): string[]
+  /**
    * 批量确保字体文件存在（合法缓存直接读，缺失时按 sources 顺序下载），返回 base64。
    * 路径约束同上但扩展名白名单为 woff2/woff/ttf/otf；下载内容校验字体魔数。
    * 与 items 对齐返回 [{ ok, base64 } | { ok: false, error }]；items 非法时抛 Error。

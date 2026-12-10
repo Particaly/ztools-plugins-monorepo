@@ -379,7 +379,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   width: 100%;
   padding: 7px 10px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
   color: var(--sm-text);
@@ -437,7 +437,7 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   padding: 4px;
   background: var(--sm-surface);
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-m);
   box-shadow: var(--sm-shadow-2);
   transform-origin: top center;
@@ -457,7 +457,7 @@ onBeforeUnmount(() => {
 .filter-input {
   width: 100%;
   padding: 5px 8px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface-2);
   font-size: var(--sm-font-s);

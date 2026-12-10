@@ -18,7 +18,6 @@ function memo(partial: Partial<Memo>): Memo {
     groupId: null,
     tags: [],
     pinned: false,
-    sensitive: false,
     order: 0,
     useCount: 0,
     lastUsedAt: null,
@@ -285,6 +284,13 @@ describe('contentKey', () => {
     expect(contentKey(base)).not.toBe(contentKey({ ...base, pinned: true }))
     expect(contentKey(base)).not.toBe(contentKey({ ...base, groupId: 'g' }))
   })
+
+  it('富文本正文计入判重：纯文本相同而格式不同是两条不同的条目', () => {
+    const base = { title: 't', content: '标题\n- a', tags: [] as string[], pinned: false }
+    const html = '<h2>标题</h2><ul><li>a</li></ul>'
+    expect(contentKey(base)).not.toBe(contentKey({ ...base, html }))
+    expect(contentKey({ ...base, html })).toBe(contentKey({ ...base, html: ` ${html.replace(/\n/g, '\r\n')} ` }))
+  })
 })
 
 describe('图片备忘导出导入', () => {
@@ -384,6 +390,40 @@ describe('图片备忘导出导入', () => {
     expect(added.content).toBe('{img:na} 中间文字 {img:bbb1}')
     expect(added.images?.map((img) => img.id)).toEqual(['na', 'bbb1'])
     expect(plan.imagesToSave).toEqual([{ slotId: 'na', dataUrl: PNG }])
+  })
+
+  it('富文本正文随 JSON 往返；重分配槽时 html 里的图片槽一并改写', () => {
+    const html = '<p>看图 <img data-slot="old01"></p><pre class="code-block" data-lang="js"><code>a</code></pre>'
+    const rich = memo({ id: 'old', content: '看图 {img:old01}\na', html, images: [{ id: 'old01', mime: 'image/png', hash: 'h', width: 1, height: 1, bytes: 5 }] })
+    const parsed = parseImportPayload(JSON.stringify(buildExportPayload([rich], [], 1, { old01: PNG })))
+    expect(parsed.ok && parsed.payload.memos[0].html).toBe(html)
+
+    const ids = ['new-id', 'slot-1']
+    const plan = planImport([], [], { app: 'snap-memo', schemaVersion: 1, exportedAt: 0, groups: [], memos: [rich], images: { old01: PNG } }, 'merge', () => ids.shift() ?? 'x')
+    expect(plan.memosToAdd[0].html).toBe('<p>看图 <img data-slot="slot-1"></p><pre class="code-block" data-lang="js"><code>a</code></pre>')
+  })
+
+  it('内容没变但本机缺像素的条目：传入 hasLocalPixels 时借导入文件补图，不传则按无变化跳过', () => {
+    const image = { id: 'sa01', mime: 'image/png', hash: 'h', width: 1, height: 1, bytes: 5 }
+    const local = memo({ id: 'same', content: '{img:sa01}', images: [{ ...image, sha256: 'a'.repeat(64) }] })
+    const incoming = {
+      app: 'snap-memo' as const,
+      schemaVersion: 1,
+      exportedAt: 0,
+      groups: [],
+      memos: [memo({ id: 'same', content: '{img:sa01}', images: [image] })],
+      images: { sa01: PNG }
+    }
+    const skipped = planImport([local], [], incoming, 'merge', () => 'x')
+    expect(skipped.memosUnchanged).toHaveLength(1)
+    expect(skipped.imagesToSave).toHaveLength(0)
+
+    const hydrate = planImport([local], [], incoming, 'merge', () => 'x', { hasLocalPixels: () => false })
+    expect(hydrate.memosUnchanged).toHaveLength(1)
+    expect(hydrate.imagesToSave).toEqual([{ slotId: 'sa01', dataUrl: PNG }])
+
+    const intact = planImport([local], [], incoming, 'merge', () => 'x', { hasLocalPixels: () => true })
+    expect(intact.imagesToSave).toHaveLength(0)
   })
 
   it('文本备忘不带 images 时不产生 imagesToSave', () => {

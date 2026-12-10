@@ -3,7 +3,7 @@
  * 应用外壳：生命周期接线（进入/退出/分离/云同步各注册一次）、主题、子输入框、
  * 全局键盘路由（子输入框转发键 + 页面焦点键共用一套处理器）、视图切换与高度管理。
  */
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { platform } from './platform'
 import { createAppStore } from './store/appStore'
 import GroupBar from './components/GroupBar.vue'
@@ -16,8 +16,16 @@ import ImageLightbox from './components/ImageLightbox.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import HelpOverlay from './components/HelpOverlay.vue'
+import TourOverlay from './components/TourOverlay.vue'
 import BatchBar from './components/BatchBar.vue'
 import { t } from './i18n/zh-CN'
+import {
+  hasConflictingPrimaryModifier,
+  isQuickModifierHeld,
+  isQuickModifierKey,
+  quickKeyIndex
+} from './core/quickKeys'
+import { clearQuickKeys, paintQuickKeys, quickKeyTarget, setQuickKeysSuppressed } from './core/quickKeyBadges'
 
 // 编辑器/设置/数据页懒加载：首屏同步渲染列表，包体按需拆分
 const EditorPanel = defineAsyncComponent(() => import('./components/EditorPanel.vue'))
@@ -45,7 +53,10 @@ let unwatchDark: (() => void) | null = null
 
 onMounted(() => {
   store.actions.init()
-  platform.onPluginEnter((action) => store.actions.handleEnter(action))
+  platform.onPluginEnter((action) => {
+    store.actions.handleEnter(action)
+    focusOnEnter()
+  })
   platform.onPluginOut(() => store.actions.handleOut())
   // 分离到独立窗口：宿主不触发 onPluginOut，行内编辑与草稿需要在这里兜底落库
   platform.onPluginDetach(() => store.actions.handleDetach())
@@ -55,14 +66,24 @@ onMounted(() => {
   // 系统明暗变化交给 store：由设置的主题模式（跟随系统/亮色/暗色）决定最终生效值
   unwatchDark = platform.watchDark((dark) => store.actions.setSystemDark(dark))
   window.addEventListener('keydown', onGlobalKeydown, true)
+  window.addEventListener('keydown', onQuickModifierStateChange, true)
+  window.addEventListener('keyup', onQuickModifierStateChange, true)
+  window.addEventListener('mousemove', onQuickModifierStateChange)
+  window.addEventListener('pointerdown', onPointerDown, true)
+  window.addEventListener('blur', onWindowBlur)
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown, true)
+  window.removeEventListener('keydown', onQuickModifierStateChange, true)
+  window.removeEventListener('keyup', onQuickModifierStateChange, true)
+  window.removeEventListener('mousemove', onQuickModifierStateChange)
+  window.removeEventListener('pointerdown', onPointerDown, true)
+  window.removeEventListener('blur', onWindowBlur)
   unwatchDark?.()
 })
 
-/** 子输入框注册（宿主可用时）；onChange 直接驱动 store.query。 */
+/** 子输入框注册（宿主可用时）；onChange 直接驱动 store.query，并主动聚焦。 */
 function applySubInput(): void {
   const si = subInput.value
   if (!si) return
@@ -74,21 +95,42 @@ function applySubInput(): void {
     t('searchPlaceholder'),
     true
   )
+  // set(focus=true) 在部分宿主版本只注册回调不拉起焦点，这里再显式聚焦一次兜底
+  si.focus()
+}
+
+/**
+ * 进入插件（初始化/后台再次进入）时主动把焦点交给搜索框。
+ * 不能只靠 view watch：进入时若视图本就是 list，watch 不会触发；
+ * 也不能只靠 applySubInput：它只在 onMounted 跑一次，后台再次进入不会再注册。
+ */
+function focusOnEnter(): void {
+  // 等 handleEnter 的同批次状态更新落定，编辑器/填写框等入口已切走视图，别抢它的焦点
+  void nextTick(() => {
+    if (store.state.view !== 'list' || store.state.pendingPaste) return
+    // 引导中焦点归引导卡片：抢回搜索框会让 →/← 与回车失效（按键落到宿主输入框）
+    if (store.state.tourStep !== null) return
+    if (subInput.value) subInput.value.focus()
+    else searchFallbackRef.value?.focus()
+  })
 }
 
 // ---- 主题与密度 ----
 
 const themeAttrs = computed(() => ({
   'data-theme': store.state.dark ? 'dark' : 'light',
+  'data-skin': store.state.settings.skin,
   'data-density': store.state.settings.density
 }))
 
-// data-theme 必须同时落在 <html> 上：base.css 的 body 颜色在 :root 作用域解析变量，
-// 只挂在 .app 上会让暗色主题继承到亮色文字（标题/输入框等不可读）
+// data-theme / data-skin 必须同时落在 <html> 上：base.css 的 body 颜色在 :root 作用域解析变量，
+// 只挂在 .app 上会让暗色主题继承到亮色文字（标题/输入框等不可读）；皮肤令牌同理（skins.css 以
+// html[data-skin=…] 压过组件 scoped 样式）。两件事一起写，避免两次重排。
 watch(
-  () => store.state.dark,
-  (dark) => {
+  [() => store.state.dark, () => store.state.settings.skin],
+  ([dark, skin]) => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+    document.documentElement.dataset.skin = skin
   },
   { immediate: true }
 )
@@ -102,10 +144,14 @@ platform.setExpendHeight(PLUGIN_HEIGHT)
 
 // 视图切换过渡（out-in）会延迟新视图挂载，聚焦改在过渡完成后执行
 function onViewEntered(): void {
-  if (store.state.view === 'list') {
-    if (subInput.value) subInput.value.focus()
-    else searchFallbackRef.value?.focus()
-  }
+  restoreListFocus()
+}
+
+/** 把焦点交回列表的搜索入口；引导进行中不动焦点（卡片独占键盘）。 */
+function restoreListFocus(): void {
+  if (store.state.view !== 'list' || store.state.tourStep !== null) return
+  if (subInput.value) subInput.value.focus()
+  else searchFallbackRef.value?.focus()
 }
 
 watch(
@@ -113,8 +159,7 @@ watch(
   (view) => {
     if (view !== 'list') return
     // 无过渡的直接聚焦兜底：reduced-motion / 过渡被跳过时 after-enter 不触发
-    if (subInput.value) subInput.value.focus()
-    else searchFallbackRef.value?.focus()
+    restoreListFocus()
   }
 )
 
@@ -164,10 +209,220 @@ function openMenuForSelection(): void {
   )
 }
 
+/**
+ * 快贴修饰键按住态：按下设置指定的修饰键（或任何带该修饰键的组合键）时给列表里
+ * **每个可复制内容**（代码片 / 智能片段 / 图片徽标）编号并显示键帽，抬起即隐藏——
+ * 序号是「按住修饰键才出现的操作层」，不占用常驻视觉。
+ * 用 keyup 收尾而不是 timeout：Alt+Tab 切走时收不到 keyup，靠窗口 blur 兜底清掉。
+ *
+ * 鼠标移动也参与判定（MouseEvent 自带各修饰键状态）：宿主子输入框聚焦时按键事件由宿主接管、
+ * 不一定转发给页面，但鼠标事件始终到达页面——按住修饰键扫过列表即可看到序号并直接单击粘贴。
+ *
+ * 同时把键盘焦点从宿主子输入框收回页面：任一修饰键按下都会触发焦点接管，
+ * 使 Ctrl+E 等普通组合键与修饰键快贴都能由插件侧接收后续主键；修饰键全部释放
+ * 后恢复搜索框。鼠标移动可兜底清理因焦点变化而未送达的修饰键释放状态。
+ */
+function onQuickModifierStateChange(e: KeyboardEvent | MouseEvent): void {
+  if (e instanceof KeyboardEvent && isComposing(e)) return
+  const modifier = store.state.settings.quickKeyModifier
+  const modifierKey = e instanceof KeyboardEvent ? modifierKeyName(e) : null
+
+  if (modifierKey !== null) {
+    if (e.type === 'keydown') {
+      pressedFocusModifiers.add(modifierKey)
+      // 任一修饰键按下都先把焦点从宿主子输入框移到插件页面，后续主键才能被插件监听。
+      takeKeyboardFocus()
+    } else {
+      pressedFocusModifiers.delete(modifierKey)
+      if (pressedFocusModifiers.size === 0 && !store.state.quickKeysVisible) {
+        releaseKeyboardFocus()
+      }
+    }
+  } else if (
+    e instanceof KeyboardEvent &&
+    e.type === 'keydown' &&
+    subInputBlurred &&
+    !store.state.quickKeysVisible
+  ) {
+    // 普通组合键主键已由插件处理；事件结束后恢复搜索框，避免快捷键永久夺走焦点。
+    window.setTimeout(releaseKeyboardFocus, 0)
+  }
+
+  // 快贴修饰键松开时先提交待执行动作；其显隐 watch 会在所有修饰键释放后恢复焦点。
+  if (e instanceof KeyboardEvent && isQuickModifierKey(e, modifier)) {
+    const down = e.type === 'keydown'
+    store.actions.setQuickKeysVisible(down)
+    if (!down) store.actions.flushQuickPaste()
+    return
+  }
+  if (isQuickModifierHeld(e, modifier)) {
+    store.actions.setQuickKeysVisible(true)
+  } else if (store.state.quickKeysVisible) {
+    store.actions.setQuickKeysVisible(false)
+  }
+
+  if (e instanceof KeyboardEvent && e.type === 'keyup' && !store.state.quickKeysVisible) {
+    releaseKeyboardFocus()
+  } else if (
+    e instanceof MouseEvent &&
+    !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey &&
+    !store.state.quickKeysVisible
+  ) {
+    releaseKeyboardFocus()
+  }
+}
+
+/**
+ * 识别修饰键事件并返回其稳定名称，兼容不同平台对 Meta 键的 key 命名差异。
+ * @param event 当前键盘事件。
+ * @returns Shift、Control、Alt 或 Meta 的标准名称；非修饰键返回 null。
+ */
+function modifierKeyName(event: KeyboardEvent): string | null {
+  if (isQuickModifierKey(event, 'shift')) return 'shift'
+  if (isQuickModifierKey(event, 'ctrl')) return 'ctrl'
+  if (isQuickModifierKey(event, 'alt')) return 'alt'
+  if (isQuickModifierKey(event, 'meta')) return 'meta'
+  return null
+}
+
+/**
+ * 窗口失焦时清理修饰键与待快贴状态；失焦期间可能收不到 keyup，必须清空本地按键记录。
+ */
+function onWindowBlur(): void {
+  pressedFocusModifiers.clear()
+  store.actions.setQuickKeysVisible(false)
+  store.actions.cancelQuickPaste()
+  releaseKeyboardFocus()
+}
+
+/** 本轮键盘会话里是否已把焦点从宿主子输入框收回页面。 */
+let subInputBlurred = false
+/** 当前仍按住的修饰键集合：全部释放后才恢复子输入框焦点。 */
+const pressedFocusModifiers = new Set<string>()
+/** 本轮快贴会话里是否发生过鼠标按下（用户已在列表里操作，松手后不再把焦点抢回搜索框）。 */
+let quickPointerUsed = false
+
+/** 把键盘焦点从宿主子输入框交给插件页面，让修饰键组合的后续主键进入页面键盘路由。 */
+function takeKeyboardFocus(): void {
+  if (subInputBlurred) return
+  const si = subInput.value
+  if (!si) return
+  subInputBlurred = true
+  quickPointerUsed = false
+  si.blur()
+}
+
+/** 快贴会话结束：把焦点还给搜索框（除非这一轮里用户点过列表、已不在列表视图或窗口已隐藏）。 */
+function releaseKeyboardFocus(): void {
+  if (!subInputBlurred) return
+  subInputBlurred = false
+  // 窗口已隐藏（修饰键+序号 粘贴后宿主收起了窗口）时不要回焦，否则可能把窗口又调出来
+  if (quickPointerUsed || store.state.view !== 'list' || document.hidden) return
+  // 引导进行中焦点留在引导卡片：回焦搜索框会让卡片上的 →/← 与回车失效
+  if (store.state.tourStep !== null) return
+  subInput.value?.focus()
+}
+
+/**
+ * 引导开场/收场的焦点交接：开场把焦点从宿主子输入框收回页面（否则 →/←、回车都被宿主吃掉，
+ * 卡片上的键盘导航无从谈起）；收场把焦点还给搜索框，关掉引导就能直接输入。
+ */
+watch(
+  () => store.state.tourStep,
+  (step) => {
+    // 引导期间不画真实键帽（编号演示在卡片里），同时不执行真实粘贴
+    setQuickKeysSuppressed(step !== null)
+    if (step !== null) takeKeyboardFocus()
+    else {
+      releaseKeyboardFocus()
+      // 关掉引导就把光标放回搜索框：看完最后一步接着就能搜，不用再点一下
+      restoreListFocus()
+    }
+  }
+)
+
+/**
+ * 键帽显隐跟随快贴修饰键按住态：编号由 DOM 扫描生成（顺序 = 屏幕上的真实顺序），
+ * 必须在渲染完成后绘制，因此放在 nextTick；隐藏时立刻清掉，避免残留旧编号。
+ */
+watch(
+  () => store.state.quickKeysVisible,
+  async (visible) => {
+    if (!visible) {
+      clearQuickKeys()
+      if (pressedFocusModifiers.size === 0) releaseKeyboardFocus()
+      return
+    }
+    await nextTick()
+    paintQuickKeys()
+  }
+)
+
+/**
+ * 修饰键+序号：按序号取到该可复制内容，把它的载荷**登记**为「松手后粘贴」。
+ * 不派发合成 click（合成事件没有用户手势，宿主对剪贴板类调用的处理不一致），
+ * 也不当场粘贴（修饰键还按着时宿主模拟的 Ctrl+V 会被修饰键污染，前台应用收不到）。
+ */
+function triggerQuickKey(index: number): boolean {
+  // 引导中不执行真实粘贴：跟着提示按住修饰键时不该把内容贴到引导背后那个应用
+  if (store.state.tourStep !== null) return false
+  let target = quickKeyTarget(index)
+  // 兜底同步补绘：修饰键与数字/字母极快连按时，显隐 watch 的 nextTick 绘制可能还没跑
+  if (!target) {
+    paintQuickKeys()
+    target = quickKeyTarget(index)
+  }
+  if (!target) return false
+  const { kind, payload } = target
+  store.actions.queueQuickPaste(() => {
+    if (kind === 'image') void store.actions.pasteImageSlot(payload)
+    else void store.actions.pasteSnippet(payload)
+  })
+  return true
+}
+
+/** 用户按过鼠标：快贴会话结束时不再把焦点抢回搜索框（可能正在列表里连点）。 */
+function onPointerDown(): void {
+  if (subInputBlurred) quickPointerUsed = true
+}
+
 function onGlobalKeydown(e: KeyboardEvent): void {
   if (isComposing(e)) return
   const mod = isMac ? e.metaKey : e.ctrlKey
   const key = e.key
+
+  // 新手引导独占键盘：→/回车 下一步、← 上一步、Esc 退出；其余按键不穿透到列表
+  // （否则回车会直接粘贴、方向键会移动选中）。焦点在卡片按钮上时回车交给按钮原生激活。
+  if (store.state.tourStep !== null) {
+    const onControl = e.target instanceof Element && Boolean(e.target.closest('button'))
+    // 长按不连翻：按住 → 或回车时只在第一次跳步
+    if (e.repeat) {
+      e.preventDefault()
+      return
+    }
+    if (key === 'Escape') {
+      e.preventDefault()
+      store.actions.endTour()
+      return
+    }
+    if (key === 'ArrowRight' || (key === 'Enter' && !onControl)) {
+      e.preventDefault()
+      store.actions.nextTourStep()
+      return
+    }
+    if (key === 'ArrowLeft') {
+      e.preventDefault()
+      store.actions.prevTourStep()
+      return
+    }
+    // Tab 留给卡片内的焦点遍历；修饰键自身放行（焦点接管与键帽显隐另有一条通路）
+    if (key === 'Tab' || key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta') return
+    e.preventDefault()
+    return
+  }
+
+  // 编辑区右键菜单自身处理方向键与 Esc；全局捕获层不要把 Esc 解释为退出编辑器。
+  if (e.target instanceof Element && e.target.closest('.rich-context-menu')) return
 
   // 自定义下拉浮层（SmSelect）打开时：按键全部交给组件自身（↑↓ 高亮 / Enter 选中 /
   // Esc、Tab 关闭），不触发列表/编辑器级快捷键（否则方向键移动选中、Esc 直接关编辑器）
@@ -210,14 +465,15 @@ function onGlobalKeydown(e: KeyboardEvent): void {
     return
   }
 
-  // 应用内确认对话框：Enter 确认 / Esc 取消
+  // 应用内确认对话框：Enter 确认 / Esc 取消；多动作形态（如分组删除选条目去向）下
+  // Enter 不拦截——焦点已在首个动作按钮上，交给按钮原生回车激活
   if (store.state.confirm) {
-    if (key === 'Enter') {
-      e.preventDefault()
-      store.actions.resolveConfirm(true)
-    } else if (key === 'Escape') {
+    if (key === 'Escape') {
       e.preventDefault()
       store.actions.resolveConfirm(false)
+    } else if (key === 'Enter' && !store.state.confirm.actions?.length) {
+      e.preventDefault()
+      store.actions.resolveConfirm(true)
     }
     return
   }
@@ -227,6 +483,15 @@ function onGlobalKeydown(e: KeyboardEvent): void {
     if (key === 'Escape' || key === 'F1') {
       e.preventDefault()
       store.actions.toggleHelp(false)
+    }
+    return
+  }
+
+  // 顶栏「更多」下拉菜单打开：Esc 关闭；↑↓/Home/End/Tab 由菜单容器（已聚焦）处理，其余不穿透
+  if (store.state.view === 'list' && store.state.showToolbarMenu) {
+    if (key === 'Escape' || key === 'Tab') {
+      e.preventDefault()
+      store.actions.setToolbarMenuOpen(false)
     }
     return
   }
@@ -250,6 +515,16 @@ function onGlobalKeydown(e: KeyboardEvent): void {
     return
   }
 
+  // 富文本编辑器的工具栏弹层（段落样式 / 色板 / 链接 / 表格）打开：Esc 只关弹层，
+  // 其余快捷键不穿透（否则回车会误保存、方向键误触正文编辑器）
+  if (store.state.view === 'editor' && store.state.editorPop) {
+    if (key === 'Escape') {
+      e.preventDefault()
+      store.actions.setEditorPop(null)
+    }
+    return
+  }
+
   // 编辑器视图：Mod+Enter 保存；Esc 关闭（含未保存确认）
   if (store.state.view === 'editor') {
     if (mod && key === 'Enter') {
@@ -258,6 +533,12 @@ function onGlobalKeydown(e: KeyboardEvent): void {
       return
     }
     if (key === 'Escape') {
+      // 正文处于「锁定输入态」（单击 / 输入进入，Tab 变缩进）：Esc 先退出锁定，不关编辑器
+      if (store.state.editorLocked) {
+        e.preventDefault()
+        store.actions.setEditorLocked(false)
+        return
+      }
       e.preventDefault()
       store.actions.closeEditor()
     }
@@ -275,6 +556,9 @@ function onGlobalKeydown(e: KeyboardEvent): void {
 
   // ---- 列表视图 ----
 
+  // 快贴修饰键（序号快贴用）：供 + / - 展开收起判定
+  const quickModifier = store.state.settings.quickKeyModifier
+
   // 焦点在可激活控件上（Tab 导航后的按钮/下拉触发器等）：激活类按键交还原生行为，
   // 不触发列表快捷键（回车粘贴 / 空格预览开关 / 方向键移动选中 / 删除条目）
   if (
@@ -284,9 +568,30 @@ function onGlobalKeydown(e: KeyboardEvent): void {
     return
   }
 
+  // 修饰键 + 加/减号：展开/收起选中条目（已展开时 + 下钻片段导航，- 先退回条目级）。
+  // 必须带快贴修饰键：裸按 + / - 会落进宿主子输入框；修饰键按住时焦点已收回页面（快贴逻辑）。
+  // 按物理键位解析（Equal/NumpadAdd、Minus/NumpadSubtract）：不同布局/Shift 下 e.key
+  // 会漂移（如 macOS Option+减号产出 –），只有 code 稳定——与序号快贴同一条原则。
+  if (
+    isQuickModifierHeld(e, quickModifier) &&
+    !hasConflictingPrimaryModifier(e, quickModifier) &&
+    !store.state.batchMode
+  ) {
+    const isPlus = e.code === 'Equal' || e.code === 'NumpadAdd'
+    const isMinus = e.code === 'Minus' || e.code === 'NumpadSubtract'
+    if (isPlus || isMinus) {
+      e.preventDefault()
+      if (isPlus) void store.actions.kbExpand()
+      else store.actions.kbCollapse()
+      return
+    }
+  }
+
   switch (key) {
     case 'ArrowUp':
       e.preventDefault()
+      // 片段导航中：↑↓ 在条目内可复制片段间切换（失效时兜底回条目移动）
+      if (store.state.snippetNav && store.actions.kbSnippetMove(-1)) return
       if (e.altKey) {
         nudgeSelected(-1)
       } else {
@@ -295,26 +600,45 @@ function onGlobalKeydown(e: KeyboardEvent): void {
       return
     case 'ArrowDown':
       e.preventDefault()
+      if (store.state.snippetNav && store.actions.kbSnippetMove(1)) return
       if (e.altKey) {
         nudgeSelected(1)
       } else {
         store.actions.moveSelection(1)
       }
       return
+    case 'ArrowLeft':
+      // 仅片段导航中作为「上一个片段」；其余场景放行（输入框光标移动等）
+      if (!isTypingTarget(e) && store.state.snippetNav) {
+        e.preventDefault()
+        store.actions.kbSnippetMove(-1)
+      }
+      return
+    case 'ArrowRight':
+      if (!isTypingTarget(e) && store.state.snippetNav) {
+        e.preventDefault()
+        store.actions.kbSnippetMove(1)
+      }
+      return
     case 'Home':
       e.preventDefault()
+      if (store.state.snippetNav && store.actions.kbSnippetMove('first')) return
       store.actions.jumpSelection('first')
       return
     case 'End':
       e.preventDefault()
+      if (store.state.snippetNav && store.actions.kbSnippetMove('last')) return
       store.actions.jumpSelection('last')
       return
     case 'PageUp':
       e.preventDefault()
+      // 条目级翻页隐式退出片段导航（高亮跟随条目移动没有意义）
+      store.actions.kbCollapse()
       store.actions.pageSelection(-1)
       return
     case 'PageDown':
       e.preventDefault()
+      store.actions.kbCollapse()
       store.actions.pageSelection(1)
       return
     case 'Enter':
@@ -322,6 +646,9 @@ function onGlobalKeydown(e: KeyboardEvent): void {
       if (store.state.batchMode) {
         const id = store.state.selectionId
         if (id) store.actions.toggleBatchSelection(id)
+      } else if (store.state.snippetNav) {
+        // 片段导航中：回车粘贴该片段，⇧+回车仅复制
+        void store.actions.kbSnippetActivate(e.shiftKey)
       } else {
         void store.actions.pasteSelected(e.shiftKey)
       }
@@ -338,6 +665,12 @@ function onGlobalKeydown(e: KeyboardEvent): void {
       if (store.state.batchMode) {
         e.preventDefault()
         store.actions.toggleBatchMode(false)
+        return
+      }
+      if (store.state.snippetNav) {
+        // 片段导航（键盘下钻）中：Esc 先退回条目级，再按逐层退出
+        e.preventDefault()
+        store.actions.kbCollapse()
         return
       }
       if (store.state.query) {
@@ -390,10 +723,18 @@ function onGlobalKeydown(e: KeyboardEvent): void {
     return
   }
 
-  if (e.altKey && !mod && /^[1-9]$/.test(key)) {
-    e.preventDefault()
-    void store.actions.quickPaste(Number(key) - 1)
-    return
+  // 快贴修饰键+数字 / +字母：直达粘贴第 N 个可复制内容（1~9 之后接 a~z，共 35 个；
+  // 编号与键帽来自同一次 DOM 扫描，序号始终对应屏幕上看到的那个片段）。
+  // 放在 Mod 快捷键之前：把 Ctrl/⌘ 选作快贴修饰键时，其组合优先用于快贴。
+  if (
+    isQuickModifierHeld(e, quickModifier) &&
+    !hasConflictingPrimaryModifier(e, quickModifier)
+  ) {
+    const index = quickKeyIndex(e)
+    if (index >= 0 && triggerQuickKey(index)) {
+      e.preventDefault()
+      return
+    }
   }
 
   if (mod && !e.altKey && !e.shiftKey) {
@@ -508,6 +849,7 @@ function focusSearch(): void {
     <ContextMenu :store="store" />
     <ConfirmDialog :store="store" />
     <HelpOverlay :store="store" />
+    <TourOverlay :store="store" />
     <ToastHost :store="store" />
   </div>
 </template>

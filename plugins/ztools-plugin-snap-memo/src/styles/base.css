@@ -133,7 +133,7 @@ button {
   gap: 6px;
   min-height: 30px;
   padding: 5px 12px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
   color: var(--sm-text);
@@ -220,7 +220,7 @@ button {
   width: 100%;
   min-height: 32px;
   padding: 6px 10px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   background: var(--sm-surface);
   transition: border-color var(--sm-dur-fast) var(--sm-ease-out);
@@ -301,10 +301,10 @@ button {
 }
 
 .sm-chip.active {
-  background: var(--sm-surface);
-  border-color: var(--sm-border);
+  background: var(--sm-chip-active-bg);
+  border-color: var(--sm-chip-active-border);
   color: var(--sm-text);
-  box-shadow: inset 0 -2px 0 var(--sm-accent);
+  box-shadow: var(--sm-chip-active-shadow);
 }
 
 .sm-chip .dot {
@@ -323,7 +323,7 @@ button {
 /* 单选组（导入策略 / 设置项） */
 .sm-seg {
   display: inline-flex;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-radius: var(--sm-radius-s);
   overflow: hidden;
 }
@@ -350,9 +350,9 @@ button {
   justify-content: center;
   min-width: 18px;
   padding: 0 5px;
-  border: 1px solid var(--sm-border);
+  border: var(--sm-control-border-w) solid var(--sm-border);
   border-bottom-width: 2px;
-  border-radius: 4px;
+  border-radius: var(--sm-radius-xs);
   background: var(--sm-surface-2);
   font-family: var(--sm-font-mono);
   font-size: var(--sm-font-xs);
@@ -365,6 +365,50 @@ button {
 .hl {
   background: var(--sm-highlight);
   border-radius: 2px;
+}
+
+/* 序号快贴键帽：按住设置的快贴修饰键时贴在「可复制内容」（代码片 / 智能片段 / 图片徽标）左上角的
+   小号编号（1~9 之后接 a~z）。节点由 core/quickKeyBadges 建在 fixed 覆盖层里——
+   不能挂在元素自身的伪元素上：标题是 ellipsis、摘要是 line-clamp，都带 overflow: hidden，
+   角标会被裁掉。覆盖层 pointer-events: none，点击一律穿透到下面的内容。 */
+.quick-key-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.quick-key-badge {
+  position: absolute;
+  transform: translate(-28%, -82%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border: 1px solid var(--sm-accent);
+  border-radius: var(--sm-radius-xs);
+  background: var(--sm-surface);
+  box-shadow: var(--sm-shadow-1);
+  color: var(--sm-accent-text);
+  font-family: var(--sm-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  animation: quick-key-in var(--sm-dur-fast) var(--sm-ease-out);
+}
+
+@keyframes quick-key-in {
+  from {
+    opacity: 0;
+    transform: translate(-28%, -82%) scale(0.75);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-28%, -82%) scale(1);
+  }
 }
 
 /* ---- 动效预设（Vue <Transition> / <TransitionGroup> 的 name）----

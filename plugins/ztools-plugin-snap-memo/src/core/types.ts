@@ -24,15 +24,20 @@ export const DEFAULT_SMART_COPY_TYPES: Record<SmartCopyType, boolean> = {
 }
 
 /**
- * 备忘内嵌图片（图文混排）：像素存独立桩文档 `sm/att/<id>` 的附件，
- * 正文用 `{img:<id>}` 标记引用（见 core/inlineImage.ts），同一图可多处引用。
+ * 备忘内嵌图片（图文混排）：像素按内容寻址存成插件数据目录下的图片文件（pluginData/snap-memo/images/
+ * `<sha256>.<扩展名>`，不进数据库），正文用 `{img:<id>}` 标记引用（见 core/inlineImage.ts），同一图可多处引用。
  */
 export interface MemoImage {
   /** 图片槽 ID（全局唯一；迁移前的旧图约定复用 memoId）。 */
   id: string
   mime: string
-  /** 图片内容指纹（FNV-1a），用于重复检测与导入去重。 */
+  /** 图片内容指纹（FNV-1a，对 dataURL 计算）：重复提示与导入去重用；与像素存放在哪里无关。 */
   hash: string
+  /**
+   * 像素字节的 SHA-256（64 位小写十六进制），即图片文件存储里的文件名主体。
+   * 有值表示像素已在文件存储；缺省表示旧图——像素还在数据库附件里，启动后分批迁移（见 store/appStore.ts）。
+   */
+  sha256?: string
   /** 原始像素宽/高（保存时解析图片头得到）；缺失时展示层用缩略图管线实测值兜底。 */
   width: number
   height: number
@@ -44,13 +49,19 @@ export interface MemoImage {
 
 export interface Memo {
   id: string
-  /** 可为空；为空时列表展示内容首行。 */
+  /** 可为空；为空时列表不渲染标题行（展开按钮独立浮在卡片右上角），正文照常从第一行展示。 */
   title: string
   /**
    * 纯文本，支持多行、占位符与行内图片标记 `{img:<slotId>}`（图文混排）。
    * 纯图条目（正文只有图片标记）content 即标记本身。
    */
   content: string
+  /**
+   * 富文本正文（规范 HTML，白名单标签/属性，见 core/richContent.ts）：仅当用到了富文本格式
+   * （标题/列表/加粗/代码块/表格/颜色…）时存在，此时 content 是它的纯文本投影——
+   * 检索、粘贴、查重、导入导出只认 content，不需要理解富文本。没有富文本格式的条目只有 content。
+   */
+  html?: string
   /**
    * 内容类型：'image' = 纯图条目（回车粘贴图片本体）；'text' = 文字或图文混排
    * （回车粘贴文字，图片标记剥离）。由 sanitize 依 content/images 推导，不手工维护。
@@ -77,8 +88,6 @@ export interface Memo {
   /** 自定义触发词：在 ZTools 主搜索栏输入后回车直接粘贴（依赖宿主动态 Feature，能力缺失时隐藏）。 */
   keyword?: string
   pinned: boolean
-  /** 敏感项：列表与预览中默认遮罩，不宣称加密。 */
-  sensitive: boolean
   /** 手动排序序号（升序），仅 sortBy='manual' 或同分组拖拽时生效。 */
   order: number
   useCount: number
@@ -104,6 +113,20 @@ export type ListMode = 'brief' | 'full'
 export type ThemeMode = 'system' | 'light' | 'dark'
 
 /**
+ * 界面皮肤（配色与材质的整套方案，与明暗模式正交）：
+ * graphite 石墨（默认，跟随宿主主题色）、wabi 侘寂、retro 复古、brutal 野兽派、sketch 铅笔手绘。
+ * 皮肤在 styles/skins.css 中以 [data-skin] 覆写令牌，组件层只消费令牌。
+ */
+export type SkinId = 'graphite' | 'wabi' | 'retro' | 'brutal' | 'sketch'
+
+/** 皮肤清单（设置页顺序 + 导入白名单）：id 与 i18n 文案键一一对应。 */
+export const SKINS: readonly SkinId[] = ['graphite', 'wabi', 'retro', 'brutal', 'sketch']
+/** 序号快贴的修饰键：按住它显示键帽，修饰键 + 序号直接粘贴；默认 alt 保持旧行为。 */
+export type QuickKeyModifier = 'alt' | 'ctrl' | 'shift' | 'meta'
+/** 设置页选项顺序（设置项与导入数据的白名单都以此为准）。 */
+export const QUICK_KEY_MODIFIERS: readonly QuickKeyModifier[] = ['alt', 'ctrl', 'shift', 'meta']
+
+/**
  * 智能快捷复制设置：自动识别便签里值得一键复制的内容（展示层叠加标记，不改原文）。
  * 反引号手动标记始终优先；识别类型开关与设置页一一对应。
  */
@@ -126,14 +149,22 @@ export interface Settings {
   listMode: ListMode
   /** 主题模式：跟随系统 / 亮色 / 暗色。 */
   themeMode: ThemeMode
+  /** 界面皮肤（配色与材质方案），与 themeMode 正交：皮肤决定色板与形状，明暗决定深浅。 */
+  skin: SkinId
+  /** 序号快贴修饰键（Alt / Ctrl / Shift / Win-⌘）；同一修饰键也用于「修饰键+单击」直接粘贴。 */
+  quickKeyModifier: QuickKeyModifier
   /** 粘贴后恢复原剪贴板内容。 */
   restoreClipboard: boolean
   /** 记录使用次数与最近使用时间。 */
   recordUsage: boolean
   /** 图片文字识别（OCR）：保存图片备忘时自动调用 ZTools OCR 提供商识别文字，结果可被搜索。 */
   imageOcrEnabled: boolean
-  /** 「图片」筛选下用网格墙展示（true）还是普通列表行（false）。 */
-  imageGridView: boolean
+  /**
+   * 敏感内容自动作为可复制项：给正文某段加上敏感标记时，该片段同时是可复制项
+   * （列表里显示为遮罩片段、可单独点击复制，快贴序号同样编号；复制输出恒为明文）。
+   * 关闭后敏感片段只作隐藏展示，不提供单独复制入口（整条复制/粘贴仍含明文）。
+   */
+  sensitiveCopyable: boolean
   /** 智能快捷复制（自动识别 + 类型开关 + LLM 辅助）。 */
   smartCopy: SmartCopySettings
 }
@@ -145,15 +176,17 @@ export const DEFAULT_SETTINGS: Settings = {
   density: 'comfortable',
   listMode: 'brief',
   themeMode: 'system',
+  skin: 'graphite',
+  quickKeyModifier: 'alt',
   restoreClipboard: false,
   recordUsage: true,
   imageOcrEnabled: false,
-  imageGridView: false,
+  sensitiveCopyable: true,
   smartCopy: { enabled: true, types: DEFAULT_SMART_COPY_TYPES, llmEnabled: false }
 }
 
 /** db 文档 ID 约定：每条备忘一个文档，分组/设置/快照各自独立文档；
- *  图片槽是仅挂附件的空桩文档（sm/att/<slotId>，像素不进同步正文）。 */
+ *  图片槽桩文档（sm/att/<slotId>）只承载旧图——像素还在数据库附件里、尚未迁到文件存储的那部分。 */
 export const DOC_PREFIX = {
   memo: 'sm/memo/',
   image: 'sm/att/',
@@ -167,12 +200,18 @@ export const DOC_PREFIX = {
 /** dbStorage 轻量键。 */
 export const KV_KEY = {
   draft: 'sm/draft',
-  seeded: 'sm/seeded'
+  seeded: 'sm/seeded',
+  /** 新手引导已看过（看完或跳过）：只在本机记一次，不随同步扩散到其他设备。 */
+  tourDone: 'sm/tour-done',
+  /** 旧图片副本（数据库附件）的清理时间戳：迁到文件存储后先保留一段宽限期，见 store/appStore.ts。 */
+  legacyImagePurgeAt: 'sm/legacy-image-purge-at'
 } as const
 
 /** 内容长度阈值：超长内容对 db 单文档有风险，保存前提醒 / 拒绝。 */
 export const CONTENT_WARN_BYTES = 64 * 1024
 export const CONTENT_MAX_BYTES = 256 * 1024
+/** 富文本正文（Memo.html）的保存上限：标记开销之外它还要与 content 同处一个文档，量级与 content 持平。 */
+export const RICH_HTML_MAX_BYTES = 256 * 1024
 /** 读取容错时的硬上限：超过该长度的内容截断保留，防止坏文档拖垮内存与检索。 */
 export const CONTENT_SANITIZE_MAX_BYTES = 1024 * 1024
 
@@ -183,11 +222,9 @@ export const IMAGE_MAX_BYTES = 8 * 1024 * 1024
 export const MAX_TAGS = 8
 export const MAX_TAG_LEN = 24
 
-/** 分组筛选视图（顶部 chips）；images 为图片类型筛选（kind='image'）。 */
-export type GroupFilter = 'all' | 'pinned' | 'recent' | 'images' | `group:${string}`
+/** 分组筛选视图（顶部 chips）。 */
+export type GroupFilter = 'all' | `group:${string}`
 
 export function isGroupFilter(v: unknown): v is GroupFilter {
-  return (
-    v === 'all' || v === 'pinned' || v === 'recent' || v === 'images' || (typeof v === 'string' && v.startsWith('group:'))
-  )
+  return v === 'all' || (typeof v === 'string' && v.startsWith('group:'))
 }

@@ -1,17 +1,22 @@
 /**
  * 存储仓库：把领域对象映射到平台 db 文档（宿主 ztools.db / 浏览器 localStorage）。
  * 文档划分见 docs/PLAN.md 第 3 节；读取全部走容错迁移，写入带 schemaVersion。
- * 图片像素按「槽」存储：每张图一个仅挂附件的桩文档 sm/att/<slotId>（宿主）或
- * kv 键 sm/img/<slotId>（浏览器开发态）；正文用 {img:<slotId>} 标记引用（图文混排）。
- * 旧版单图结构（附件挂在 memo 文档上）读取时回退兼容，并在 loadAll 里物理迁移到桩文档。
+ * 图片像素走**内容寻址文件存储**（platform.imageFiles：宿主 pluginData 下按 SHA-256 命名），
+ * 数据库里只留 images[] 元数据（sha256 指向文件）；正文用 {img:<slotId>} 标记引用（图文混排）。
+ * 文件存储不可用（老宿主 / 缺 preload）或图片尚未迁移时，回退旧的槽存储：
+ * 每张图一个仅挂附件的桩文档 sm/att/<slotId>（宿主）或 kv 键 sm/img/<slotId>（浏览器开发态）。
+ * v1 单图结构（附件挂在 memo 文档上）读取时回退兼容，并在 loadAll 里物理迁移到桩文档。
+ * 旧图 → 文件存储的搬迁、孤儿文件回收与旧副本的宽限期清理由 store 编排（本模块只提供原语）。
  */
 import type { PlatformApi } from '../platform'
 import {
   CONTENT_MAX_BYTES,
   DOC_PREFIX,
   KV_KEY,
+  RICH_HTML_MAX_BYTES,
   type Group,
   type Memo,
+  type MemoImage,
   type Settings
 } from '../core/types'
 import { allImageSlots } from '../core/inlineImage'
@@ -23,6 +28,16 @@ export const BACKUP_MAX_MEMOS = 500
 
 /** 图片在 kv 中的键前缀（仅浏览器开发态使用）。 */
 const IMG_KV_PREFIX = 'sm/img/'
+
+/** 文件存储只收位图：SVG 等矢量格式不落图片目录（其字节不满足「图片文件」的形状约定）。 */
+const RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp', 'image/bmp'])
+
+/** 写入文件存储后的图片元数据：sha256 是文件名主体，mime 按文件头字节校正过。 */
+export interface StoredImage {
+  sha256: string
+  mime: string
+  bytes: number
+}
 
 export interface RepositoryData {
   memos: Memo[]
@@ -41,14 +56,39 @@ export interface Repository {
   loadAll(): RepositoryData
   saveMemo(memo: Memo): boolean
   removeMemo(id: string): boolean
-  /** 保存一张图片的像素（dataURL）到槽桩文档；调用方需先保存 memo 文档本身。 */
+  /** 图片文件存储（内容寻址，pluginData）是否可用；不可用时新图片回退旧槽存储。 */
+  hasImageFiles(): boolean
+  /** 图片目录的绝对路径（数据页展示用）；文件存储不可用返回 null。 */
+  imageStoreDir(): string | null
+  /**
+   * 把图片字节写入文件存储，返回元数据（内容哈希 / 按字节校正的 MIME / 字节数）。
+   * 文件存储不可用、非位图或写入失败返回 null（调用方改走 saveImage）。
+   */
+  storeImageBytes(bytes: Uint8Array, mime: string): StoredImage | null
+  /** 文件存储里的全部图片（内容哈希列表，孤儿回收用）；不可用返回空数组。 */
+  listImageFiles(): string[]
+  /** 删除文件存储里的一个图片文件（没有任何条目引用时由回收调用）；返回是否确实删除了文件。 */
+  removeImageFile(sha256: string): boolean
+  /** 保存一张图片的像素（dataURL）到旧槽存储；调用方需先保存 memo 文档本身。 */
   saveImage(slotId: string, dataUrl: string): boolean
-  /** 读取槽图片 dataURL；不存在返回 null（含旧结构 memo 文档附件回退）。 */
-  loadImage(slotId: string): string | null
-  /** 读取槽图片原始字节与 MIME（展示/缩略图路径用，避免 base64 编解码往返）。 */
-  loadImageBytes(slotId: string): { bytes: Uint8Array; mime: string } | null
-  /** 删除槽桩文档（图片从条目移除时调用）。 */
+  /**
+   * 按图片元数据读取原始字节与 MIME（展示/缩略图路径用，避免 base64 编解码往返）：
+   * 文件存储按 sha256 取，缺失时回退旧槽存储（含旧结构 memo 文档附件）。
+   * 传字符串槽 ID 时只走旧槽存储（旧数据迁移用）。不存在返回 null。
+   */
+  loadImageBytes(target: MemoImage | string): { bytes: Uint8Array; mime: string } | null
+  /** 同 loadImageBytes，返回 dataURL；不存在返回 null。 */
+  loadImage(target: MemoImage | string): string | null
+  /** 清理旧槽存储里某个槽的像素与桩文档（条目删除时调用）；文件存储的图片不在此删除。 */
   removeImageSlot(slotId: string): boolean
+  /** 旧图片副本的清理时间戳（见 store 的 LEGACY_IMAGE_GRACE_MS）；未安排返回 null。 */
+  getLegacyPurgeAt(): number | null
+  setLegacyPurgeAt(at: number): void
+  /**
+   * 清理旧槽存储：删除 keepSlots 之外的全部桩文档，返回删除数量。
+   * 只有宿主的桩文档可枚举；浏览器开发态的图片在 kv 里（无枚举能力），不清理。
+   */
+  purgeLegacyImages(keepSlots: Set<string>): number
   saveGroups(groups: Group[]): boolean
   saveSettings(settings: Settings): boolean
   /** 智能复制「忽略这条」名单（存内容的 FNV 哈希数组，不含原文）。 */
@@ -61,6 +101,9 @@ export interface Repository {
   clearDraft(): void
   isSeeded(): boolean
   markSeeded(): void
+  /** 新手引导是否已看过（看完或跳过都算）：只看一次，重播走引导入口。 */
+  isTourDone(): boolean
+  markTourDone(): void
 }
 
 /** UTF-8 字节数（与编辑器侧 new Blob().size 同口径，中文内容不会绕过上限）。 */
@@ -76,13 +119,79 @@ export function createRepository(platformApi: PlatformApi): Repository {
 
   function saveMemoDoc(memo: Memo): boolean {
     if (textBytes(memo.content) > CONTENT_MAX_BYTES) return false
+    if (memo.html && textBytes(memo.html) > RICH_HTML_MAX_BYTES) return false
     return db.putDoc(DOC_PREFIX.memo + memo.id, { ...memo, schemaVersion: CURRENT_SCHEMA_VERSION })
   }
 
-  // ---- 图片像素数据（按槽存储） ----
-  // 宿主：槽桩文档 sm/att/<slotId> 只挂附件（postAttachment 要求文档已存在）。
-  // 浏览器开发态（attachments=null）：dataURL 直接放 kv。
+  // ---- 图片像素数据 ----
+  // 首选内容寻址文件存储（宿主 pluginData，像素不进数据库）；
+  // 不可用时回退旧槽存储：宿主桩文档 sm/att/<slotId> 只挂附件（postAttachment 要求文档已存在），
+  // 浏览器开发态（attachments=null）dataURL 直接放 kv。
+  const files = platformApi.imageFiles ?? null
 
+  function storeImageBytes(bytes: Uint8Array, mime: string): StoredImage | null {
+    if (!files || bytes.length === 0 || !RASTER_MIMES.has(mime.trim().toLowerCase())) return null
+    const stored = files.put(bytes, mime)
+    return stored ? { sha256: stored.hash, mime: stored.mime, bytes: bytes.length } : null
+  }
+
+  function listImageFiles(): string[] {
+    return files ? files.list() : []
+  }
+
+  function removeImageFile(sha256: string): boolean {
+    return files ? files.remove(sha256) : false
+  }
+
+  /** 图片目录绝对路径；文件存储不可用时为 null（数据页据此改用「存数据库附件」的说明）。 */
+  function imageStoreDir(): string | null {
+    return files ? files.dir : null
+  }
+
+  /** 旧槽存储读取：宿主读桩文档附件（旧结构唯一图片挂在 memo 文档上，槽 ID 约定等于 memoId），开发态读 kv。 */
+  function loadLegacyBytes(slotId: string): { bytes: Uint8Array; mime: string } | null {
+    if (att) {
+      return att.get(DOC_PREFIX.image + slotId) ?? att.get(DOC_PREFIX.memo + slotId)
+    }
+    const dataUrl = kv.getItem<string>(IMG_KV_PREFIX + slotId)
+    if (!dataUrl) return null
+    const parsed = parseDataUrl(dataUrl)
+    return parsed ? { bytes: base64ToBytes(parsed.base64), mime: parsed.mime } : null
+  }
+
+  function loadImageBytes(target: MemoImage | string): { bytes: Uint8Array; mime: string } | null {
+    if (files && typeof target !== 'string' && target.sha256) {
+      const stored = files.get(target.sha256)
+      if (stored) return stored
+    }
+    return loadLegacyBytes(typeof target === 'string' ? target : target.id)
+  }
+
+  function loadImage(target: MemoImage | string): string | null {
+    const data = loadImageBytes(target)
+    if (!data) return null
+    // mime 归一：宿主 getAttachmentType 返回值实现不一（可能缺 image/ 前缀），
+    // 非 image/* 形式按字节魔数重新嗅探，保证拼出的 dataURL 过得了宿主白名单
+    return `data:${normalizeImageMime(data.mime, data.bytes)};base64,${bytesToBase64(data.bytes)}`
+  }
+
+  function removeImageSlot(slotId: string): boolean {
+    if (att) return db.removeDoc(DOC_PREFIX.image + slotId)
+    kv.removeItem(IMG_KV_PREFIX + slotId)
+    return true
+  }
+
+  function purgeLegacyImages(keepSlots: Set<string>): number {
+    if (!att) return 0
+    let removed = 0
+    for (const doc of db.allDocs(DOC_PREFIX.image)) {
+      if (keepSlots.has(doc.id.slice(DOC_PREFIX.image.length))) continue
+      if (db.removeDoc(doc.id)) removed += 1
+    }
+    return removed
+  }
+
+  /** 旧槽存储写入（文件存储不可用时的回退）：宿主建桩文档挂附件，开发态 dataURL 放 kv。 */
   function saveImage(slotId: string, dataUrl: string): boolean {
     const parsed = parseDataUrl(dataUrl)
     if (!parsed) return false
@@ -95,32 +204,6 @@ export function createRepository(platformApi: PlatformApi): Repository {
     db.removeDoc(docId)
     if (!db.putDoc(docId, { stub: true, schemaVersion: CURRENT_SCHEMA_VERSION })) return false
     return att.put(docId, parsed.mime, base64ToBytes(parsed.base64))
-  }
-
-  function loadImageBytes(slotId: string): { bytes: Uint8Array; mime: string } | null {
-    if (att) {
-      // 新地址优先；旧结构唯一图片挂在 memo 文档附件上（槽 ID 约定等于 memoId）
-      const data = att.get(DOC_PREFIX.image + slotId) ?? att.get(DOC_PREFIX.memo + slotId)
-      return data
-    }
-    const dataUrl = kv.getItem<string>(IMG_KV_PREFIX + slotId)
-    if (!dataUrl) return null
-    const parsed = parseDataUrl(dataUrl)
-    return parsed ? { bytes: base64ToBytes(parsed.base64), mime: parsed.mime } : null
-  }
-
-  function loadImage(slotId: string): string | null {
-    const data = loadImageBytes(slotId)
-    if (!data) return null
-    // mime 归一：宿主 getAttachmentType 返回值实现不一（可能缺 image/ 前缀），
-    // 非 image/* 形式按字节魔数重新嗅探，保证拼出的 dataURL 过得了宿主白名单
-    return `data:${normalizeImageMime(data.mime, data.bytes)};base64,${bytesToBase64(data.bytes)}`
-  }
-
-  function removeImageSlot(slotId: string): boolean {
-    if (att) return db.removeDoc(DOC_PREFIX.image + slotId)
-    kv.removeItem(IMG_KV_PREFIX + slotId)
-    return true
   }
 
   /**
@@ -180,10 +263,13 @@ export function createRepository(platformApi: PlatformApi): Repository {
       return saveMemoDoc(memo)
     },
     removeMemo(id) {
-      // 宿主：删文档连带清附件；槽桩文档一并删除（像素随条目走）
+      // 宿主：删文档连带清附件；旧图的桩文档一并删除（像素随条目走）。
+      // 已迁到文件存储的图只删条目文档：图片文件按内容寻址、可能被多条备忘共用，由启动时的孤儿回收清理；
+      // 它留在旧槽里的副本也不在这里删——宽限期内其他设备还要靠它迁出各自的本地文件（见 store 的清理编排）
       const memoDoc = db.getDoc<Memo>(DOC_PREFIX.memo + id)
-      const slots = memoDoc ? allImageSlots(memoDoc.value) : []
-      for (const slot of slots) {
+      const images = memoDoc?.value.images
+      const legacySlots = images?.length ? images.filter((img) => !img.sha256).map((img) => img.id) : allImageSlots(memoDoc?.value ?? { id, images: [] })
+      for (const slot of legacySlots) {
         if (att) db.removeDoc(DOC_PREFIX.image + slot)
         kv.removeItem(IMG_KV_PREFIX + slot)
       }
@@ -191,10 +277,23 @@ export function createRepository(platformApi: PlatformApi): Repository {
       kv.removeItem(IMG_KV_PREFIX + id)
       return db.removeDoc(DOC_PREFIX.memo + id)
     },
+    hasImageFiles: () => files !== null,
+    imageStoreDir,
+    storeImageBytes,
+    listImageFiles,
+    removeImageFile,
     saveImage,
     loadImage,
     loadImageBytes,
     removeImageSlot,
+    getLegacyPurgeAt() {
+      const at = kv.getItem<unknown>(KV_KEY.legacyImagePurgeAt)
+      return typeof at === 'number' && Number.isFinite(at) ? at : null
+    },
+    setLegacyPurgeAt(at) {
+      kv.setItem(KV_KEY.legacyImagePurgeAt, at)
+    },
+    purgeLegacyImages,
     saveGroups(groups) {
       return db.putDoc(DOC_PREFIX.groups, { groups, schemaVersion: CURRENT_SCHEMA_VERSION })
     },
@@ -245,6 +344,12 @@ export function createRepository(platformApi: PlatformApi): Repository {
     },
     markSeeded() {
       kv.setItem(KV_KEY.seeded, true)
+    },
+    isTourDone() {
+      return kv.getItem<boolean>(KV_KEY.tourDone) === true
+    },
+    markTourDone() {
+      kv.setItem(KV_KEY.tourDone, true)
     }
   }
 }

@@ -1,11 +1,17 @@
 <script setup lang="ts">
 /**
  * 设置页：每项一句话说明，修改即时生效（store 内直接持久化）。
+ * 外观：明暗模式（跟随系统/亮色/暗色）+ 界面风格（五套皮肤，与明暗正交）+ 密度 + 展示模式。
+ * 皮肤选择器是缩略预览：每个小样用自身的 data-skin / data-theme 渲染，直接看到该皮肤的
+ * 纸色、边框粗细、圆角与选中态，不靠文字猜。
  * 图片 OCR：开关。识别走 ZTools「提供商」中设为默认的 OCR 提供商（宿主 ztools.ocr）。
  * 智能快捷复制：总开关 + 各识别类型开关 + AI 辅助识别（宿主 ztools.ai 缺失时禁用）。
+ * 序号快贴修饰键：Alt / Ctrl / Shift / Win(⌘)，切换后键帽触发与提示文案同步变化。
  */
 import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
+import { QUICK_KEY_MODIFIERS, SKINS, type SkinId } from '../core/types'
+import { quickModifierKeyLabel } from '../core/quickKeys'
 import { SMART_COPY_TYPES, SMART_COPY_TYPE_LABEL_KEY } from '../core/smartCopy/types'
 import { t } from '../i18n/zh-CN'
 
@@ -13,6 +19,15 @@ defineProps<{ store: AppStore }>()
 
 const ocrAvailable = platform.ocr !== null
 const aiAvailable = platform.ai !== null
+
+/** 皮肤 id → 文案键：设置页与预览小样共用。 */
+const SKIN_LABEL_KEY: Record<SkinId, string> = {
+  graphite: 'settingsPage.skinGraphite',
+  wabi: 'settingsPage.skinWabi',
+  retro: 'settingsPage.skinRetro',
+  brutal: 'settingsPage.skinBrutal',
+  sketch: 'settingsPage.skinSketch'
+}
 </script>
 
 <template>
@@ -39,6 +54,37 @@ const aiAvailable = platform.ai !== null
                   ? t('settingsPage.themeLight')
                   : t('settingsPage.themeDark')
             }}
+          </button>
+        </div>
+      </div>
+
+      <div class="skin-block">
+        <div class="skin-head">
+          <span class="row-label">{{ t('settingsPage.skin') }}</span>
+          <span class="row-hint">{{ t('settingsPage.skinHint') }}</span>
+        </div>
+        <div class="skin-grid" role="radiogroup" :aria-label="t('settingsPage.skin')">
+          <button
+            v-for="skin in SKINS"
+            :key="skin"
+            class="skin-tile"
+            :class="{ active: store.state.settings.skin === skin }"
+            role="radio"
+            :aria-checked="store.state.settings.skin === skin"
+            @click="store.actions.updateSetting('skin', skin)"
+          >
+            <span
+              class="skin-preview"
+              :data-skin="skin"
+              :data-theme="store.state.dark ? 'dark' : 'light'"
+              aria-hidden="true"
+            >
+              <span class="sp-row"><i /></span>
+              <span class="sp-row sel"><i /></span>
+              <span class="sp-row"><i /></span>
+              <span class="sp-row"><i /></span>
+            </span>
+            <span class="skin-name">{{ t(SKIN_LABEL_KEY[skin]) }}</span>
           </button>
         </div>
       </div>
@@ -110,6 +156,23 @@ const aiAvailable = platform.ai !== null
 
       <div class="row">
         <div class="row-text">
+          <span class="row-label">{{ t('settingsPage.quickKeyModifier') }}</span>
+          <span class="row-hint">{{ t('settingsPage.quickKeyModifierHint') }}</span>
+        </div>
+        <div class="sm-seg">
+          <button
+            v-for="opt in QUICK_KEY_MODIFIERS"
+            :key="opt"
+            :class="{ active: store.state.settings.quickKeyModifier === opt }"
+            @click="store.actions.updateSetting('quickKeyModifier', opt)"
+          >
+            {{ quickModifierKeyLabel(opt, platform.isMac) }}
+          </button>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="row-text">
           <span class="row-label">{{ t('settingsPage.sortBy') }}</span>
         </div>
         <div class="sm-seg">
@@ -130,6 +193,21 @@ const aiAvailable = platform.ai !== null
             }}
           </button>
         </div>
+      </div>
+
+      <div class="row">
+        <div class="row-text">
+          <span class="row-label">{{ t('settingsPage.sensitiveCopyable') }}</span>
+          <span class="row-hint">{{ t('settingsPage.sensitiveCopyableHint') }}</span>
+        </div>
+        <button
+          class="sm-switch"
+          :class="{ on: store.state.settings.sensitiveCopyable }"
+          role="switch"
+          :aria-checked="store.state.settings.sensitiveCopyable"
+          :aria-label="t('settingsPage.sensitiveCopyable')"
+          @click="store.actions.updateSetting('sensitiveCopyable', !store.state.settings.sensitiveCopyable)"
+        />
       </div>
 
       <div class="row">
@@ -307,6 +385,109 @@ const aiAvailable = platform.ai !== null
   align-items: center;
   gap: 10px;
   flex: none;
+}
+
+/* ---- 界面风格选择器 ----
+   五张小样等宽排开：每张是「窗口底 + 三条备忘行」，中间那条按该皮肤的选中态渲染。
+   小样自身带 data-skin / data-theme，直接复用 skins.css 的令牌，因此预览与实际效果一致。 */
+.skin-block {
+  padding: 10px 0 12px;
+  border-bottom: 1px solid var(--sm-border);
+}
+
+.skin-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+}
+
+.skin-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+}
+
+.skin-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 3px;
+  border: 1px solid transparent;
+  border-radius: var(--sm-radius-s);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    border-color var(--sm-dur-fast) var(--sm-ease-out),
+    background var(--sm-dur-fast) var(--sm-ease-out);
+}
+
+.skin-tile:hover {
+  background: var(--sm-hover);
+}
+
+.skin-tile.active {
+  border-color: var(--sm-accent);
+  background: var(--sm-accent-soft);
+}
+
+.skin-tile:focus-visible {
+  outline: 2px solid var(--sm-accent);
+  outline-offset: 1px;
+}
+
+/* 小样窗口：底色/圆角/边框都取该皮肤的令牌 */
+.skin-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px;
+  border-radius: var(--sm-radius-s);
+  background: var(--sm-bg);
+  box-shadow: inset 0 0 0 1px var(--sm-border-strong);
+}
+
+.sp-row {
+  display: flex;
+  align-items: center;
+  height: 10px;
+  padding: 0 3px;
+  border-radius: var(--sm-radius-xs);
+  background: var(--sm-surface);
+  box-shadow: inset 0 0 0 1px var(--sm-border);
+}
+
+.sp-row.sel {
+  background: var(--sm-select-bg);
+  box-shadow: inset 0 0 0 1px var(--sm-select-border);
+}
+
+.sp-row i {
+  display: block;
+  width: 58%;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--sm-text-3);
+}
+
+.sp-row.sel i {
+  width: 78%;
+  background: var(--sm-text);
+}
+
+.skin-name {
+  font-size: var(--sm-font-xs);
+  line-height: 1.2;
+  color: var(--sm-text-2);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skin-tile.active .skin-name {
+  color: var(--sm-text);
 }
 
 /* 智能复制类型开关网格：两列排布，总开关关闭时整体置灰不可点 */

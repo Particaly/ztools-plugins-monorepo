@@ -7,6 +7,9 @@
  * - 读写均走扩展名白名单（json/txt/md/csv/yml/yaml），写入为同目录临时文件 + 原子重命名；
  * - 文本读取上限 16MB（防误选大文件阻塞渲染进程）；
  * - 图片读写扩展名白名单 + 8MB 上限；临时图片自动清理（24h 之前或超量）；
+ * - 备忘图片存储（内容寻址）：像素按内容 SHA-256 命名写入渲染层传入的数据目录
+ *   （宿主 pluginData 下的 snap-memo/images），文件名完全由本模块生成、不接受外部文件名，
+ *   读写删列都只认「64 位十六进制哈希 + 白名单扩展名」这一个形状（见下方图片文件存储段）；
  * - 字体缓存：扩展名白名单（woff2/woff/ttf/otf），下载内容校验字体魔数，网络仅访问
  *   渲染层传入的 npmmirror / jsDelivr 字体源（见 src/core/fonts.ts 清单）；
  * - 跨插件数据提取：只读打开宿主本地 LMDB（复用宿主自带 lmdb 模块），读取范围限定
@@ -251,6 +254,166 @@ function writeTempImage(dataUrl) {
   const file = path.join(dir, `img-${Date.now()}-${Math.floor(Math.random() * 1e6)}.${ext}`)
   fs.writeFileSync(file, buf)
   return file
+}
+
+// ---- 备忘图片文件存储（内容寻址，不进数据库）----
+// 备忘内嵌图片的像素按内容哈希落盘：同一张图只存一份，数据库文档里只留哈希等元数据。
+// 目录由渲染层传入（宿主 getPath('pluginData') 拼出，见 src/platform/ztoolsHost.ts）：
+// 宿主的 pluginData 可能位于点开头的目录下（如 ~/.ztools），所以这里不套用 assertValidPath
+// 的「禁止隐藏段」规则——敏感文件风险来自任意路径 + 任意文件名的读写，而本模块的文件名
+// 恒为「SHA-256 + 图片扩展名」且由本模块生成，读写删列都只匹配这一个形状。
+
+/** 图片文件名：64 位小写十六进制哈希 + 白名单扩展名。 */
+const IMAGE_FILE_RE = /^([0-9a-f]{64})\.(png|jpg|gif|webp|bmp)$/
+/** 按此顺序探测已存文件的扩展名（读取时不知道当初的 MIME）。 */
+const IMAGE_FILE_EXTS = ['png', 'jpg', 'gif', 'webp', 'bmp']
+/** MIME → 扩展名（与 IMAGE_EXT_MIME 反向；jpeg 归一为 jpg）。 */
+const IMAGE_MIME_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/bmp': 'bmp'
+}
+
+/** 校验图片目录：非空绝对路径、无 NUL。 */
+function assertImageDir(dir) {
+  if (typeof dir !== 'string' || !dir.trim()) {
+    throw new Error('图片目录不能为空')
+  }
+  if (dir.includes('\0')) {
+    throw new Error('图片目录包含非法字符')
+  }
+  if (!path.isAbsolute(dir)) {
+    throw new Error('图片目录必须是绝对路径')
+  }
+}
+
+/** 校验图片哈希（文件名主体）：仅接受 64 位小写十六进制。 */
+function assertImageHash(hash) {
+  if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) {
+    throw new Error('图片哈希无效')
+  }
+}
+
+/** 按文件头魔数推断扩展名；未识别返回空串（调用方回退 MIME 映射）。 */
+function sniffImageExt(buf) {
+  if (!buf || buf.length < 12) return ''
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png'
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg'
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'gif'
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'webp'
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return 'bmp'
+  return ''
+}
+
+/** 渲染层传来的字节（经 contextBridge 可能是 Uint8Array 或等价的数组视图）→ Node Buffer。 */
+function toBuffer(bytes) {
+  if (Buffer.isBuffer(bytes)) return bytes
+  if (bytes instanceof Uint8Array) return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (ArrayBuffer.isView(bytes)) return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  throw new Error('图片数据无效')
+}
+
+/**
+ * 写入一张图片并返回其内容哈希。
+ * 文件名为 `<sha256>.<ext>`：哈希由本模块对字节计算，扩展名优先按文件头魔数推断
+ * （附件 MIME 元数据不可信），其次按传入 MIME 映射，都不行回退 png。
+ * 同哈希文件已存在且大小一致时跳过写入（内容寻址天然去重）；写入为临时文件 + 原子重命名。
+ * 失败抛带中文信息的 Error；返回 { hash, mime, bytes }。
+ */
+function writeStoredImage(dir, bytes, mime) {
+  assertImageDir(dir)
+  let buf
+  try {
+    buf = toBuffer(bytes)
+  } catch (e) {
+    throw new Error('图片数据无效')
+  }
+  if (buf.length === 0) {
+    throw new Error('图片数据无效')
+  }
+  if (buf.length > IMAGE_MAX_BYTES) {
+    throw new Error('图片超过 8MB，无法保存')
+  }
+  const ext = sniffImageExt(buf) || IMAGE_MIME_EXT[String(mime || '').toLowerCase()] || 'png'
+  const hash = nodeCrypto.createHash('sha256').update(buf).digest('hex')
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, `${hash}.${ext}`)
+  let exists = false
+  try {
+    exists = fs.statSync(file).size === buf.length
+  } catch (_) {
+    exists = false
+  }
+  if (!exists) {
+    const tmp = path.join(dir, `.${hash}.tmp-${process.pid}-${Date.now()}`)
+    try {
+      fs.writeFileSync(tmp, buf)
+      fs.renameSync(tmp, file)
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp)
+      } catch (_) {
+        /* 清理失败忽略 */
+      }
+      throw new Error(`写入图片文件失败：${e.message}`)
+    }
+  }
+  return { hash, mime: IMAGE_EXT_MIME[ext], bytes: buf.length }
+}
+
+/**
+ * 按哈希读取图片（依次探测白名单扩展名），返回 { bytes, mime }；不存在或读取失败返回 null。
+ * MIME 取自实际命中的扩展名，与当初写入时的魔数推断一致。
+ */
+function readStoredImage(dir, hash) {
+  assertImageDir(dir)
+  assertImageHash(hash)
+  for (const ext of IMAGE_FILE_EXTS) {
+    const file = path.join(dir, `${hash}.${ext}`)
+    let buf
+    try {
+      buf = fs.readFileSync(file)
+    } catch (_) {
+      continue
+    }
+    if (buf.length === 0 || buf.length > IMAGE_MAX_BYTES) return null
+    return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), mime: IMAGE_EXT_MIME[ext] }
+  }
+  return null
+}
+
+/** 删除哈希对应的图片文件（探测全部白名单扩展名）；返回是否确实删除了文件。 */
+function removeStoredImage(dir, hash) {
+  assertImageDir(dir)
+  assertImageHash(hash)
+  let removed = false
+  for (const ext of IMAGE_FILE_EXTS) {
+    try {
+      fs.unlinkSync(path.join(dir, `${hash}.${ext}`))
+      removed = true
+    } catch (_) {
+      /* 该扩展名不存在属正常情况 */
+    }
+  }
+  return removed
+}
+
+/** 列出目录内全部图片文件的哈希（目录不存在返回空数组；非图片形状的文件一律忽略）。 */
+function listStoredImages(dir) {
+  try {
+    assertImageDir(dir)
+    const hashes = []
+    for (const name of fs.readdirSync(dir)) {
+      const m = IMAGE_FILE_RE.exec(name)
+      if (m) hashes.push(m[1])
+    }
+    return hashes.sort()
+  } catch (_) {
+    return []
+  }
 }
 
 // ---- 字体缓存与下载（中文普体 3.0 + 英文 Maple Mono，清单见 src/core/fonts.ts）----
@@ -869,6 +1032,10 @@ if (typeof window !== 'undefined') {
     readClipboardImage,
     readImageFile,
     writeTempImage,
+    writeStoredImage,
+    readStoredImage,
+    removeStoredImage,
+    listStoredImages,
     ensureFontFiles,
     readHostPluginData
   }
@@ -896,6 +1063,10 @@ module.exports = {
   readClipboardImage,
   readImageFile,
   writeTempImage,
+  writeStoredImage,
+  readStoredImage,
+  removeStoredImage,
+  listStoredImages,
   ensureFontFiles,
   readHostPluginData
 }
