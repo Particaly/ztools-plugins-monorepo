@@ -533,6 +533,7 @@ export const zhCN = {
       phone: '手机号',
       ip: 'IP 地址',
       hostPort: '主机端口',
+      datetime: '日期时间',
       filePath: '文件路径',
       command: '命令行',
       token: '密钥/哈希',

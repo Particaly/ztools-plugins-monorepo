@@ -17,6 +17,7 @@ export const DEFAULT_SMART_COPY_TYPES: Record<SmartCopyType, boolean> = {
   phone: true,
   ip: true,
   hostPort: true,
+  datetime: true,
   filePath: true,
   command: true,
   token: true,

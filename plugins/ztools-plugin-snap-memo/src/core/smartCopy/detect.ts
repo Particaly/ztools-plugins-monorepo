@@ -16,6 +16,7 @@ import { emailRecognizer } from './recognizers/email'
 import { phoneRecognizer } from './recognizers/phone'
 import { ipRecognizer } from './recognizers/ip'
 import { hostPortRecognizer } from './recognizers/hostPort'
+import { datetimeRecognizer } from './recognizers/datetime'
 import { filePathRecognizer } from './recognizers/filePath'
 import { commandRecognizer } from './recognizers/command'
 import { tokenRecognizer } from './recognizers/token'
@@ -31,6 +32,7 @@ const RECOGNIZERS = [
   phoneRecognizer,
   ipRecognizer,
   hostPortRecognizer,
+  datetimeRecognizer,
   filePathRecognizer,
   commandRecognizer,
   tokenRecognizer,

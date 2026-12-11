@@ -5,6 +5,7 @@ import { emailRecognizer } from '../src/core/smartCopy/recognizers/email'
 import { phoneRecognizer } from '../src/core/smartCopy/recognizers/phone'
 import { ipRecognizer } from '../src/core/smartCopy/recognizers/ip'
 import { hostPortRecognizer } from '../src/core/smartCopy/recognizers/hostPort'
+import { datetimeRecognizer } from '../src/core/smartCopy/recognizers/datetime'
 import { filePathRecognizer } from '../src/core/smartCopy/recognizers/filePath'
 import { commandRecognizer } from '../src/core/smartCopy/recognizers/command'
 import { tokenRecognizer } from '../src/core/smartCopy/recognizers/token'
@@ -142,6 +143,58 @@ describe('hostPortRecognizer 主机端口识别', () => {
 
   it('边界：邮箱冒号后缀不识别（排除 user@ 前缀）', () => {
     expect(hostPortRecognizer.recognize('邮件 user@example.com:8080 结束')).toEqual([])
+  })
+})
+
+describe('datetimeRecognizer 日期时间识别', () => {
+  it('正例：日期+时间整体命中（重叠候选交由编排层消歧取最长）', () => {
+    expect(
+      texts('会议 2024-11-15 14:30 开始', datetimeRecognizer.recognize('会议 2024-11-15 14:30 开始'))
+    ).toEqual(['2024-11-15 14:30', '2024-11-15', '14:30'])
+    expect(
+      texts('发布 2024/11/15 09:05:30 上线', datetimeRecognizer.recognize('发布 2024/11/15 09:05:30 上线'))
+    ).toEqual(['2024/11/15 09:05:30', '2024/11/15', '09:05:30'])
+    expect(texts('ISO 2024-11-15T14:30:25Z', datetimeRecognizer.recognize('ISO 2024-11-15T14:30:25Z'))).toEqual([
+      '2024-11-15T14:30:25',
+      '2024-11-15',
+      '14:30:25'
+    ])
+  })
+
+  it('正例：纯日期（横线/斜线/点号分隔）与中文日期', () => {
+    expect(texts('截止 2024-11-15 提交', datetimeRecognizer.recognize('截止 2024-11-15 提交'))).toEqual(['2024-11-15'])
+    expect(texts('结算 2024/11/15 到账', datetimeRecognizer.recognize('结算 2024/11/15 到账'))).toEqual(['2024/11/15'])
+    expect(texts('版本 2024.11.15 发布', datetimeRecognizer.recognize('版本 2024.11.15 发布'))).toEqual(['2024.11.15'])
+    expect(texts('生日 2024年11月15日 聚餐', datetimeRecognizer.recognize('生日 2024年11月15日 聚餐'))).toEqual([
+      '2024年11月15日'
+    ])
+    expect(texts('提醒 11月15号 交房租', datetimeRecognizer.recognize('提醒 11月15号 交房租'))).toEqual(['11月15号'])
+  })
+
+  it('正例：纯时间与中文时刻', () => {
+    expect(texts('开会 14:30 别迟到', datetimeRecognizer.recognize('开会 14:30 别迟到'))).toEqual(['14:30'])
+    expect(texts('打卡 09:05:30 上班', datetimeRecognizer.recognize('打卡 09:05:30 上班'))).toEqual(['09:05:30'])
+    expect(texts('下午 2点30分 开会', datetimeRecognizer.recognize('下午 2点30分 开会'))).toEqual(['2点30分'])
+  })
+
+  it('反例：非法数值与短形态', () => {
+    expect(datetimeRecognizer.recognize('越界 2024-13-40 日期')).toEqual([])
+    expect(texts('非法 2024-11-15 25:61', datetimeRecognizer.recognize('非法 2024-11-15 25:61'))).toEqual(['2024-11-15'])
+    expect(datetimeRecognizer.recognize('2位年份 24-11-15 不识别')).toEqual([])
+    expect(datetimeRecognizer.recognize('短语 2点5折 不误报')).toEqual([])
+  })
+
+  it('边界：嵌在数字串中不截，IP/比例/端口形态不误报', () => {
+    expect(datetimeRecognizer.recognize('订单 20241115001 编号')).toEqual([])
+    expect(datetimeRecognizer.recognize('版本 v1.2.3 尾接数字 2024-11-155')).toEqual([])
+    expect(datetimeRecognizer.recognize('比例 2:3 不匹配')).toEqual([])
+    expect(datetimeRecognizer.recognize('端口 a.com:8080')).toEqual([])
+    expect(datetimeRecognizer.recognize('时间 12:30:45:67 异常串')).toEqual([])
+  })
+
+  it('边界：句末标点不吞（日期后接中文标点自然截断）', () => {
+    const s = '截止 2024-11-15。'
+    expect(texts(s, datetimeRecognizer.recognize(s))).toEqual(['2024-11-15'])
   })
 })
 
@@ -365,6 +418,14 @@ describe('detectSmart 编排与消歧', () => {
     const s = '服务器 192.168.1.1，手机 13800138000，配置 /etc/nginx/nginx.conf'
     const matches = detectSmart(s)
     expect(matches.map((m) => m.type).sort()).toEqual(['filePath', 'ip', 'phone'])
+  })
+
+  it('消歧：日期+时间整体优先于其内部的日期/时间', () => {
+    const s = '会议 2024-11-15 14:30 开始'
+    const matches = detectSmart(s)
+    expect(matches).toHaveLength(1)
+    expect(matches[0].type).toBe('datetime')
+    expect(matches[0].text).toBe('2024-11-15 14:30')
   })
 
   it('消歧：URL 整体优先于内部的 host:port', () => {
