@@ -43,6 +43,8 @@
   --sm-select-shadow: 0 1px 2px rgba(58, 58, 58, 0.06);
 
   --sm-danger: #a4483c;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #5f7350;
   --sm-warning-bg: #f1e7d1;
   --sm-warning-text: #7a6134;
@@ -82,6 +84,8 @@
   --sm-select-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 
   --sm-danger: #cf8074;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #9ab48a;
   --sm-warning-bg: #332c1f;
   --sm-warning-text: #d3b98a;
@@ -111,6 +115,8 @@
   --sm-select-shadow: none;
 
   --sm-danger: #c94c4c;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #2e4a3f;
   --sm-warning-bg: #f8e8c9;
   --sm-warning-text: #816904;
@@ -149,6 +155,8 @@
   --sm-select-border: color-mix(in srgb, var(--sm-accent) 56%, #745837);
 
   --sm-danger: #d97070;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #8fb0a1;
   --sm-warning-bg: #3a2f1c;
   --sm-warning-text: #d9b36a;
@@ -179,6 +187,8 @@
   --sm-select-shadow: 4px 4px 0 var(--sm-accent);
 
   --sm-danger: #d92b2b;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #00a86b;
   --sm-warning-bg: #fff3cc;
   --sm-warning-text: #7a5b00;
@@ -219,6 +229,8 @@
   --sm-select-shadow: 3px 3px 0 var(--sm-accent);
 
   --sm-danger: #ff5d5d;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #38d99a;
   --sm-warning-bg: #3a2f10;
   --sm-warning-text: #ffec27;
@@ -254,6 +266,8 @@
   --sm-select-shadow: 4px 4px 0 color-mix(in srgb, var(--sm-accent) 32%, rgba(44, 44, 44, 0.18));
 
   --sm-danger: #e74c3c;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #27ae60;
   --sm-warning-bg: #fdf0d5;
   --sm-warning-text: #a1741a;
@@ -293,6 +307,8 @@
   --sm-select-shadow: 4px 4px 0 color-mix(in srgb, var(--sm-accent) 26%, rgba(0, 0, 0, 0.42));
 
   --sm-danger: #f07361;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
   --sm-success: #4fc98a;
   --sm-warning-bg: #3a3223;
   --sm-warning-text: #e0bb6f;

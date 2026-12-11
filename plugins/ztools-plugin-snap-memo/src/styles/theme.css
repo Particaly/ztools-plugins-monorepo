@@ -13,6 +13,9 @@
   --sm-accent-fill: color-mix(in srgb, var(--sm-accent) 90%, #0a0f1e);
   --sm-accent-fill-hover: color-mix(in srgb, var(--sm-accent) 82%, #0a0f1e);
   --sm-accent-text: color-mix(in srgb, var(--sm-accent) 74%, #0a0f1e);
+  /* 危险填充：与 accent-fill 同配方（压墨保证白字对比度），danger 主按钮（删除确认）用 */
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 90%, #0a0f1e);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 82%, #0a0f1e);
 
   --sm-bg: #f7f8fa;
   --sm-surface: #ffffff;
@@ -120,6 +123,8 @@
   --sm-select-bg: color-mix(in srgb, var(--sm-accent) 12%, var(--sm-surface));
   --sm-select-border: color-mix(in srgb, var(--sm-accent) 46%, var(--sm-border));
   --sm-danger: #e5695f;
+  --sm-danger-fill: color-mix(in srgb, var(--sm-danger) 88%, #000000);
+  --sm-danger-fill-hover: color-mix(in srgb, var(--sm-danger) 80%, #000000);
   --sm-success: #4fc98a;
   --sm-warning-bg: #3a3320;
   --sm-warning-text: #d9b36a;

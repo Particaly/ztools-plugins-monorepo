@@ -170,8 +170,27 @@ button {
   color: #fff;
 }
 
+/* 危险按钮（删除确认等）：红字描边态；作为确认框主按钮时加 .primary 变实心红填充 */
 .sm-btn.danger {
   color: var(--sm-danger);
+}
+
+.sm-btn.danger.primary {
+  background: var(--sm-danger-fill);
+  border-color: var(--sm-danger-fill);
+  color: #fff;
+}
+
+.sm-btn.danger.primary:hover {
+  background: var(--sm-danger-fill-hover);
+  border-color: var(--sm-danger-fill-hover);
+}
+
+/* 危险主按钮里的键帽：与 primary 同口径，跟随按钮底色 */
+.sm-btn.danger.primary .kbd {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #fff;
 }
 
 .sm-btn.small {

@@ -12,7 +12,7 @@ import {
   sortNoQuery,
   type ScoredMemo
 } from '../core/search'
-import { resolveSegments, parsePlaceholders, hasInputPlaceholder, type InputPrompt, type Segment } from '../core/placeholders'
+import { resolveSegments, parsePlaceholders, resolveTemplate, hasInputPlaceholder, type InputPrompt, type Segment } from '../core/placeholders'
 import { newGroupId, newMemoId } from '../core/id'
 import { quickModifierKeyLabel } from '../core/quickKeys'
 import { TOUR_STEPS } from '../core/tour'
@@ -1511,10 +1511,37 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   // ---------- 删除 / 批量 ----------
 
   /**
+   * 删除确认文案里对条目的指称：标题优先；无标题用正文首行非空行截断；
+   * 纯图条目（正文只有图片标记）用「图片备忘」兜底。均已剥图片标记、解析占位符。
+   */
+  function memoLabel(memo: Memo): string {
+    if (memo.title.trim()) return resolveTemplate(memo.title, {}).text.slice(0, 40)
+    const body = stripImageTokens(resolveTemplate(memo.content, {}).text)
+    const firstLine = body.split('\n').find((l) => l.trim())
+    if (firstLine) return firstLine.trim().slice(0, 40)
+    return t('imageMemo')
+  }
+
+  /**
+   * 删除一条备忘：二次确认后执行物理删除（右键菜单 / 悬浮删除钮 / Delete 键同走此处）。
+   * 确认前只弹窗不动数据；danger 形态焦点落在取消钮，顺手回车不会误删。
+   * 实际删除（自动快照 + 5 秒撤销）见 removeMemoInternal。
+   */
+  function deleteMemo(id: string): void {
+    const memo = state.memos.find((m) => m.id === id)
+    if (!memo) return
+    requestConfirm(
+      t('confirm.deleteMemo', { title: memoLabel(memo) }),
+      () => removeMemoInternal(id),
+      { danger: true }
+    )
+  }
+
+  /**
    * 物理删除一条备忘：删除前自动快照；为撤销保留旧图的像素（按图片槽），
    * 撤销窗口内可完整恢复（含触发词与使用统计）。
    */
-  function deleteMemo(id: string): void {
+  function removeMemoInternal(id: string): void {
     const idx = state.memos.findIndex((m) => m.id === id)
     if (idx === -1) return
     const memo = state.memos[idx]!
@@ -1544,7 +1571,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     })
   }
 
-  /** 物理删除并彻底清理一条备忘（无撤销路径；仅批量/内部使用）。 */
+  /** 物理删除并彻底清理一条备忘（无撤销路径；仅分组删除内部使用）。 */
   function purgeMemo(id: string): void {
     const idx = state.memos.findIndex((m) => m.id === id)
     if (idx === -1) return
@@ -1756,7 +1783,7 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   function batchDeleteSelected(): void {
     const ids = [...state.batchSelection]
     if (ids.length === 0) return
-    requestConfirm(t('toasts.batchDeleted', { count: ids.length }), () => {
+    requestConfirm(t('confirm.batchDelete', { count: ids.length }), () => {
       batchDelete(ids)
       toggleBatchMode(false)
     }, { danger: true })

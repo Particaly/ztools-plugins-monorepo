@@ -362,7 +362,9 @@ export const zhCN = {
   confirm: {
     title: '确认操作',
     ok: '确定',
-    cancel: '取消'
+    cancel: '取消',
+    deleteMemo: '删除「{title}」？删除前会自动快照，5 秒内可撤销。',
+    batchDelete: '删除所选 {count} 条？删除前会自动快照，5 秒内可撤销。'
   },
   help: {
     title: '键盘快捷键',
