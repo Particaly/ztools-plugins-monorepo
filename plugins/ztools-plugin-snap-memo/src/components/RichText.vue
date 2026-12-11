@@ -28,17 +28,18 @@ const props = defineProps<{
 
 type Node = { kind: 'text'; text: string; code: boolean; smart?: SmartMatch } | { kind: 'image'; id: string }
 
-/** 智能识别的运行条件（随设置 / 忽略名单 / LLM 缓存变化）。 */
+/** 智能识别的运行条件（随设置 / 忽略名单 / 地址模型缓存变化）。 */
 const smartCtx = computed<SmartContext>(() => {
   const sc = props.store.state.settings.smartCopy
   const set = new Set<SmartCopyType>()
   for (const type of SMART_COPY_TYPES) if (sc.types[type]) set.add(type)
   return {
     enabled: sc.enabled && set.size > 0 ? set : null,
-    llmEnabled: sc.llmEnabled,
+    // 地址模型层：类型启用 + 模型已就绪才跑（未下载时不请求，避免每次渲染都探测）
+    addressEnabled: set.has('address') && props.store.state.addrModel.ready,
     ignored: props.store.state.smartIgnores,
-    requestLlm: (chunk: string) => props.store.actions.requestSmartLlm(chunk),
-    llmCache: props.store.state.smartLlm
+    requestAddress: (text: string) => props.store.actions.requestSmartAddress(text),
+    addressCache: props.store.state.smartAddr
   }
 })
 

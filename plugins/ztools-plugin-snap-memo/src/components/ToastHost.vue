@@ -1,10 +1,15 @@
 <script setup lang="ts">
 /**
  * 轻量 Toast 宿主：成功/失败/带撤销动作三种形态，自动消失（撤销类 5 秒）。
+ * 批量浮条与 Toast 同在 bottom:44px 会叠在一起：批量模式开启期间 Toast 整体上移
+ * （浮条高度 + 间距，随浮条进出平滑过渡），不再互相遮盖。
  */
+import { computed } from 'vue'
 import type { AppStore } from '../store/appStore'
 
 const props = defineProps<{ store: AppStore }>()
+
+const lifted = computed(() => props.store.state.batchMode)
 
 function dismiss(id: number): void {
   props.store.actions.dismissToast(id)
@@ -12,7 +17,7 @@ function dismiss(id: number): void {
 </script>
 
 <template>
-  <div class="toast-host" aria-live="polite">
+  <div class="toast-host" :class="{ lifted }" aria-live="polite">
     <TransitionGroup name="slide">
       <div
         v-for="item in store.state.toasts"
@@ -43,6 +48,12 @@ function dismiss(id: number): void {
   gap: 6px;
   z-index: 60;
   pointer-events: none;
+  transition: bottom var(--sm-dur-base) var(--sm-ease-in-out);
+}
+
+/* 批量浮条显示期间整体上移（浮条实高约 42px + 8px 间距），给浮条让位；退出多选时落回原位 */
+.toast-host.lifted {
+  bottom: calc(44px + 50px);
 }
 
 .toast {

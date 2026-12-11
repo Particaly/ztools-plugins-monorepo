@@ -18,8 +18,8 @@
  * 图片尺寸/体积徽标显示在元信息行；
  * 行内代码片/智能片段/图片徽标点击即复制；按住快贴修饰键时这些可复制内容前面浮现序号键帽，
  * 修饰键+该键 或 修饰键+单击即直接粘贴（快捷键说明见帮助浮层）；
- * 展开/收起入口：右上角绝对定位的箭头、标题行、摘要区，以及条目顶部 36px 内的普通区域
- * （可复制片段 / 链接 / 敏感区块 / 行内代码 / 按钮 / 缩略图各有自己的语义，不参与切换）；
+ * 展开/收起入口：右上角绝对定位的箭头、标题行、摘要区，以及条目内任意非交互空白区
+ * （可复制片段 / 链接 / 敏感区块 / 行内代码 / 按钮 / 缩略图 / 元信息行各有自己的语义，不参与切换）；
  * 条目操作（复制/编辑/删除等）走右键菜单；多选模式下左侧出现复选框，点击条目即切换选中。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -723,11 +723,13 @@ const ocrHits = computed<Array<{ id: string; index: number; text: string }>>(() 
 })
 
 /**
- * 浮框是否展开：命中识别文字，且指针停在条目上。
- * 只跟随指针（不随选中常显）：浮框是浮层，常显会压住相邻条目、抢掉本该落到列表上的点击；
- * 未悬停时靠缩略图左上角的命中标记提示「这张图的文字命中了搜索」。
+ * 浮框是否展开：命中识别文字，且指针停在条目上或条目被选中（键盘 ↑↓ 选中也算）。
+ * 选中常显是为了键盘用户：纯跟随指针时，靠方向键检索的用户永远看不到识别命中；
+ * 选中态只会有一个条目，浮框压住相邻条目的代价可控。
  */
-const ocrCalloutOpen = computed(() => ocrHits.value.length > 0 && itemHover.value)
+const ocrCalloutOpen = computed(
+  () => ocrHits.value.length > 0 && (itemHover.value || props.selected)
+)
 
 /** 浮框正文：每张命中图片的识别文字按搜索命中切片（高亮片段直接交给模板渲染）。 */
 const ocrCalloutBlocks = computed(() =>
@@ -986,42 +988,34 @@ function marksFromElement(el: Element): Set<string> {
 }
 
 /**
- * 点击缩略图：简洁形式（未展开）下第一步是展开条目——图片恢复完整展示；
- * 已展开/完整模式下再次点击才全屏查看。悬浮快览中的图片仍直接全屏（浮层本身就是大图）。
+ * 点击缩略图：直接全屏查看当前这张图——少一步点击（原「首击展开再击全屏」的两段式
+ * 改为单击直达；展开入口保留给右上角箭头、标题行、摘要区与顶部热区）。
+ * 悬浮快览中的图片同样直接全屏（浮层本身就是大图）。
  */
 function onThumbClick(id: string): void {
   closePeek()
-  if (!fullMode.value && !expanded.value) {
-    props.store.actions.toggleExpanded(props.memo.id) // 首击展开（写 store，分组快照可还原）
-    return
-  }
   props.store.actions.openLightboxForMemo(props.memo.id, id)
 }
 
-/** 顶部点击展开/收起的热区高度（从条目上边缘算起）。 */
-const TOP_TOGGLE_ZONE = 36
-/** 这些区域各有自己的点击语义（或已自行处理展开/收起），不参与顶部热区切换。 */
-const TOP_TOGGLE_EXCLUDE =
-  '.line-main, .line-preview, .expand-toggle, [data-copyable], a, .secret-span, .code-block, button, .grip, .thumb-strip, .thumb-wrap, .thumb-skeleton, .thumb-missing'
+/** 这些区域各有自己的点击语义（或已自行处理展开/收起），不参与空白区切换。 */
+const BLANK_TOGGLE_EXCLUDE =
+  '.line-main, .line-preview, .expand-toggle, [data-copyable], a, .secret-span, .code-block, button, .grip, .thumb-strip, .thumb-wrap, .thumb-skeleton, .thumb-missing, .hover-actions, .line-meta'
 
 /**
- * 顶部热区判定：点条目上方 36px 内的普通区域（非可复制项 / 链接 / 敏感区块 / 行内代码 / 按钮 / 缩略图）
- * 即展开或收起——展开后不必非得点右上角箭头。标题行与摘要区已有各自的展开入口，此处跳过避免重复触发。
+ * 空白区判定：点条目内「没有任何自己语义」的空白（上缘 36px、卡片内边距、行间空隙等）
+ * 即展开或收起——展开入口不再只在卡片上半部，底部空白与顶部行为一致。
+ * 标题行与摘要区已有各自的展开入口，此处跳过避免重复触发。
  */
-function isTopToggleClick(e: MouseEvent): boolean {
+function isBlankToggleClick(e: MouseEvent): boolean {
   if (e.detail > 1 || !expandable.value || batchMode.value) return false
   if (window.getSelection()?.isCollapsed === false) return false
-  const el = itemEl.value
-  if (!el) return false
-  const rect = el.getBoundingClientRect()
-  if (e.clientY < rect.top || e.clientY > rect.top + TOP_TOGGLE_ZONE) return false
-  return e.target instanceof Element && !e.target.closest(TOP_TOGGLE_EXCLUDE)
+  return e.target instanceof Element && !e.target.closest(BLANK_TOGGLE_EXCLUDE)
 }
 
 /**
  * 点击条目：快贴修饰键+单击（点在条目空白处）= 直接粘贴整条（行内可复制内容各自有自己的序号，
  * 点它们时由片段自己处理）；其余情况多选模式下切换选中，普通模式仅选中条目，
- * 顶部热区的普通点击再触发展开/收起。
+ * 条目内空白区（无自身语义的区域）的普通点击再触发展开/收起。
  */
 function onClick(e: MouseEvent): void {
   if (isQuickModifierHeld(e, props.store.state.settings.quickKeyModifier) && !batchMode.value) {
@@ -1035,7 +1029,7 @@ function onClick(e: MouseEvent): void {
     props.store.actions.toggleBatchSelection(props.memo.id, e.shiftKey)
     return
   }
-  if (isTopToggleClick(e)) toggleExpand()
+  if (isBlankToggleClick(e)) toggleExpand()
 }
 
 function onBatchToggle(e: MouseEvent): void {
@@ -1053,7 +1047,7 @@ function onBatchToggle(e: MouseEvent): void {
  *                描满后头部熄灭、整圈光边保持；
  *   2. expand —— chip 向右变宽给删除钮腾位（槽位 0→15px + 间隔 2px），钮内容同步渐显（240ms，
  *                S 形缓动：起步与收尾都缓，宽度变化全程可见）；光边几何逐帧跟随实测尺寸，× 全程在框内。
- * 悬停等待：移入不立刻动——用户可能只是想点标签筛选——停留满 1s 才启动入场相位链，
+ * 悬停等待：移入不立刻动——用户可能只是想点标签筛选——停留满 350ms 才启动入场相位链，
  *           等待期内移出或点击标签即取消（常态本就没动过，无需收场）。
  * 暖态入场（删除标签后 5s 内移入标签，便于连续删除）：不等、不描边——光边直接是完整一圈，
  *           随 chip 变宽、钮内容渐显的同一条进度整体渐显（240ms）。
@@ -1066,7 +1060,7 @@ const FWD_EXPAND_MS = 240
 const REV_EXPAND_MS = 120
 const REV_STROKE_MS = 500
 /** 移入后要停留多久才启动动画（给「只想点击」留出余量）。 */
-const TAG_HOVER_DELAY_MS = 1000
+const TAG_HOVER_DELAY_MS = 350
 
 /** 删除钮槽位的终宽与它同标签文字的间隔（px）；展开时按展开度线性长到终值。 */
 const DEL_SLOT_WIDTH = 15
@@ -1280,7 +1274,7 @@ function playTagReverse(el: HTMLElement): void {
 /**
  * 移入：暖态（删除标签后 5s 窗口内）不等、不描边，直接「光边 + 变宽 + 钮内容」一起渐显，
  * 并挂起暖态倒计时——指针停在标签上期间窗口不流逝，移出才恢复（见 onTagLeave）；
- * 否则不立刻动——用户移入可能只是想点标签筛选——挂 1s 等待，到点才播入场相位链
+ * 否则不立刻动——用户移入可能只是想点标签筛选——挂 350ms 等待，到点才播入场相位链
  * （流光描边 → 变宽 + 钮内容渐显）；等待期内移出或点击标签会把等待撤掉。
  */
 function onTagEnter(e: MouseEvent): void {
@@ -1343,6 +1337,18 @@ function onTagClick(tag: string, e: MouseEvent): void {
 function onTagRemove(tag: string): void {
   markTagWarm()
   props.store.actions.removeMemoTag(props.memo.id, tag)
+}
+
+// ---- 卡片悬浮操作钮：hover 浮出 复制 / 编辑 / 删除（与右键菜单同一组动作，引导演示与之呼应） ----
+
+/** 复制整条（图片复制图片、文本复制文本；只复制不粘贴）。 */
+async function hoverCopy(): Promise<void> {
+  await props.store.actions.copyMemo(props.memo)
+}
+
+/** 悬浮删除：与右键菜单删除同一条路径（删除后 5 秒可撤销）。 */
+function hoverDelete(): void {
+  props.store.actions.deleteMemo(props.memo.id)
 }
 </script>
 
@@ -1444,7 +1450,7 @@ function onTagRemove(tag: string): void {
                   class="thumb"
                   :class="{ loaded: thumbLoaded.has(slot) }"
                   :src="thumbSrcOf(slot)"
-                  :title="!fullMode && !expanded ? t('item.expand') : t('image.fullscreen')"
+                  :title="t('image.fullscreen')"
                   alt=""
                   draggable="false"
                   @load="thumbLoaded.add(slot)"
@@ -1526,7 +1532,7 @@ function onTagRemove(tag: string): void {
           {{ groupName }}
         </span>
         <!--
-          标签 chip：扁平化设计（常态无边框）。移入后先停 1s（用户可能只是想点击；等待期内移出
+          标签 chip：扁平化设计（常态无边框）。移入后先停 350ms（用户可能只是想点击；等待期内移出
           或点击即取消），之后流光先在常态宽度上沿边框匀速绕一圈（1s），边框随流光逐渐显现；
           描满后 chip 再向右变宽给删除钮腾位，钮内容同步渐显（240ms），变宽过程光边逐帧跟随，
           × 全程在框内。移出严格反向（钮内容渐隐 + 变窄、再光边回撤），时长减半。
@@ -1547,13 +1553,17 @@ function onTagRemove(tag: string): void {
           <!--
             删除钮：槽位（button）默认宽 0，流光描满后才展开占位，chip 随之变宽；
             本体（inner）与槽位共用同一条展开进度渐显，被槽位裁切，只在光边内部显露。
+            键盘可达：Tab 进入后槽位强制展开、Enter/Space 触发删除（槽位展开态也同步给光边，
+            不依赖悬浮动画）。
           -->
           <button
             class="meta-tag-del"
             :title="t('item.tagRemove')"
             :aria-label="t('select.removeTag', { name: tag })"
-            tabindex="-1"
+            tabindex="0"
             @click.stop="onTagRemove(tag)"
+            @keydown.enter.stop.prevent="onTagRemove(tag)"
+            @keydown.space.stop.prevent="onTagRemove(tag)"
           >
             <span class="meta-tag-del-inner"><Icon name="close" :size="10" /></span>
           </button>
@@ -1568,6 +1578,33 @@ function onTagRemove(tag: string): void {
         </span>
         <span v-if="imageMetaText" class="meta-dims">{{ imageMetaText }}</span>
       </div>
+    </div>
+    <!-- 悬浮操作钮：hover/键盘聚焦条目时浮出 复制/编辑/删除（与右键菜单同一组动作） -->
+    <div v-if="!batchMode" class="hover-actions" :class="{ 'no-toggle': !expandable }">
+      <button
+        class="hover-btn"
+        :title="t('menu.copy')"
+        :aria-label="t('menu.copy')"
+        @click.stop="hoverCopy"
+      >
+        <Icon name="copy" :size="13" />
+      </button>
+      <button
+        class="hover-btn"
+        :title="t('menu.edit')"
+        :aria-label="t('menu.edit')"
+        @click.stop="props.store.actions.editMemo(props.memo.id)"
+      >
+        <Icon name="edit" :size="13" />
+      </button>
+      <button
+        class="hover-btn danger"
+        :title="t('menu.delete')"
+        :aria-label="t('menu.delete')"
+        @click.stop="hoverDelete"
+      >
+        <Icon name="trash" :size="13" />
+      </button>
     </div>
     <!-- 展开/收起开关：绝对定位在卡片右上角，不占标题行——无标题条目也能展开/收起 -->
     <button
@@ -1876,6 +1913,74 @@ function onTagRemove(tag: string): void {
 .expand-toggle:hover {
   background: var(--sm-hover);
   color: var(--sm-text);
+}
+
+/*
+ * 悬浮操作钮：贴在展开开关左侧（无展开开关时贴右缘），hover 条目或焦点进入时浮出；
+ * 与展开开关共用上缘定位，避免两排浮动控件打架。多选模式下不渲染。
+ */
+.hover-actions {
+  position: absolute;
+  top: 8px;
+  right: 34px;
+  z-index: 2;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--sm-radius-s);
+  background: var(--sm-surface);
+  border: var(--sm-control-border-w) solid var(--sm-border);
+  box-shadow: var(--sm-shadow-2);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-3px);
+  transition:
+    opacity var(--sm-dur-fast) var(--sm-ease-out),
+    transform var(--sm-dur-fast) var(--sm-ease-out),
+    visibility var(--sm-dur-fast);
+}
+
+.hover-actions.no-toggle {
+  right: 8px;
+}
+
+.memo-item:hover .hover-actions,
+.hover-actions:focus-within {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+}
+
+.hover-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--sm-radius-xs);
+  background: transparent;
+  color: var(--sm-text-3);
+  cursor: pointer;
+  transition: background var(--sm-dur-fast) var(--sm-ease-out), color var(--sm-dur-fast) var(--sm-ease-out);
+}
+
+.hover-btn:hover {
+  background: var(--sm-hover);
+  color: var(--sm-text);
+}
+
+.hover-btn.danger:hover {
+  color: var(--sm-danger);
+}
+
+/* 触屏无 hover：操作钮常显（与缩略图操作条同一策略） */
+@media (pointer: coarse) {
+  .hover-actions {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+  }
 }
 
 /*
@@ -2300,6 +2405,20 @@ function onTagRemove(tag: string): void {
 .meta-tag-del:hover .meta-tag-del-inner {
   background: var(--sm-hover);
   color: var(--sm-danger);
+  border-radius: 4px;
+}
+
+/* 键盘可达：Tab 聚焦删除钮时槽位强制展开、内容常显——键盘用户无需先等悬浮流光 */
+.meta-tag-del:focus-visible {
+  width: 15px;
+  margin-left: 2px;
+  outline: none;
+}
+
+.meta-tag-del:focus-visible .meta-tag-del-inner {
+  opacity: 1;
+  outline: 1.5px solid var(--sm-accent);
+  outline-offset: 1px;
   border-radius: 4px;
 }
 

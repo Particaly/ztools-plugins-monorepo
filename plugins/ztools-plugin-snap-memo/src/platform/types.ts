@@ -24,12 +24,6 @@ export interface DynamicFeatureInput {
   cmds: string[]
 }
 
-/** AI 对话消息（宿主 ztools.ai 的最小子集；reasoning_content 等字段不透传）。 */
-export interface AiChatMessage {
-  role: 'system' | 'user' | 'assistant'
-  content: string
-}
-
 /** 字体文件下载源：tarball=npm 包 tgz（member 为包内目标文件，按 basename 匹配提取）；file=单文件直链。 */
 export type FontSource = { kind: 'file'; url: string } | { kind: 'tarball'; url: string; member: string }
 
@@ -43,6 +37,62 @@ export interface FontFileRequest {
 export interface FontFileResult {
   ok: boolean
   base64?: string
+  error?: string
+}
+
+/**
+ * 地址识别模型（addr_extractor*.node）安装状态：真值来源是文件本身
+ * （体积达标 + 已装版本与配置一致 + 产物平台匹配），不靠渲染层记忆。
+ * 原生模块按「平台-架构」各发一份（Mach-O / PE / ELF 互不通用），
+ * 当前平台没有对应产物时 supported=false，能力整体停用。
+ */
+export interface AddressModelStatus {
+  /** 当前平台-架构在 plugin.json 里有对应产物。 */
+  supported: boolean
+  /** 当前平台-架构键（如 win32-x64），用于提示与排查。 */
+  target: string
+  /** 文件已就位且版本匹配（且产物平台对得上）。 */
+  ready: boolean
+  /** 配置里的目标版本（plugin.json nativeAddr.version）。 */
+  version: string
+  fileName: string
+  /** 模型文件绝对路径（pluginData 目录下）。 */
+  path: string
+  /** 模型所在目录（pluginData 下）。 */
+  dir: string
+  bytes: number
+  /** 旁挂元数据记录的已装版本；从未下载过为 null。 */
+  installedVersion: string | null
+  /** 文件在但加载失败 / 产物平台不符的原因。 */
+  loadError: string
+}
+
+/** 模型下载进度（total 未知时为 0）。 */
+export interface AddressModelProgress {
+  loaded: number
+  total: number
+  percent: number
+}
+
+/** 模型下载结果：cancelled=true 表示用户取消，其余失败看 error。 */
+export interface AddressModelDownloadResult {
+  ok: boolean
+  cancelled?: boolean
+  error?: string
+  status?: AddressModelStatus
+}
+
+/** 模型识别出的地址片段：start/end 为原文 UTF-16 码元下标（可直接 slice）。 */
+export interface AddressHit {
+  start: number
+  end: number
+  text: string
+}
+
+/** 模型识别结果：模型未就绪/加载失败时 ok=false，调用方降级为仅规则层。 */
+export interface AddressExtractResult {
+  ok: boolean
+  hits: AddressHit[]
   error?: string
 }
 
@@ -151,20 +201,6 @@ export interface PlatformApi {
     recognize(dataUrl: string): Promise<string | null>
   } | null
 
-  /**
-   * AI 文本调用：走宿主 ZTools「AI」能力（ztools.ai 非流式，使用用户在宿主中配置的默认模型）。
-   * 宿主未提供 AI 能力时为 null（浏览器开发态 / 旧版本宿主），调用方按能力缺失降级。
-   */
-  ai: {
-    /**
-     * 非流式对话一次，返回模型回复文本。
-     * @param messages 消息列表（system + user 等）
-     * @param opts.timeoutMs 超时毫秒数；到时 abort 调用
-     * @returns 回复文本；失败、超时或空回复返回 null（调用方静默降级）
-     */
-    chat(messages: AiChatMessage[], opts?: { timeoutMs?: number }): Promise<string | null>
-  } | null
-
   /** 文档型存储（宿主 db / 浏览器 localStorage）。 */
   db: {
     getDoc<T = unknown>(id: string): { id: string; value: T } | null
@@ -249,6 +285,28 @@ export interface PlatformApi {
      * 任一能力缺失返回 null；单个文件失败不影响其余（见 FontFileResult）。
      */
     ensureFiles(items: FontFileRequest[]): Promise<FontFileResult[] | null>
+  } | null
+
+  /**
+   * 地址识别模型（addr_extractor.node，从文本里提取地址信息）：
+   * 二进制不随安装包分发，首次启用时下载到 pluginData 目录，之后 require 加载。
+   * 宿主缺 preload 能力时为 null（浏览器开发态），调用方按「无模型」降级为仅规则层识别。
+   */
+  addressModel: {
+    /** 模型所在目录绝对路径（pluginData 下）；不可用返回 null。 */
+    dir(): string | null
+    /** 查询安装状态（读文件 + 旁挂版本，不联网）。 */
+    status(): Promise<AddressModelStatus | null>
+    /** 下载并安装（镜像竞速加速），逐块上报进度；重复调用会取消上一次。 */
+    download(onProgress?: (p: AddressModelProgress) => void): Promise<AddressModelDownloadResult>
+    /** 取消进行中的下载。 */
+    cancel(): void
+    /** 卸载并删除已下载的模型文件。 */
+    remove(): Promise<boolean>
+    /** 用模型提取地址；模型未就绪/加载失败时 ok=false。 */
+    extract(text: string): Promise<AddressExtractResult>
+    /** 可用的下载加速前缀（设置页展示「走哪个镜像」用）。 */
+    hosts(): string[]
   } | null
 
   /**

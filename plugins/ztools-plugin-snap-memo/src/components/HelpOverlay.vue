@@ -78,6 +78,17 @@ const sections = computed(() => {
 })
 
 /**
+ * 鼠标操作说明：与新手引导的「假鼠标」演示步骤互相呼应（引导看动画，这里查文字）。
+ */
+const mouseTips = computed(() => [
+  t('help.mouseContextmenu'),
+  t('help.mousePeek'),
+  t('help.mouseChip'),
+  t('help.mouseThumb'),
+  t('help.mouseTag')
+])
+
+/**
  * 弹窗打开后聚焦滚动容器，让 ↑/↓、PgUp/PgDn、Home/End 走原生滚动，
  * 不受此前焦点在搜索框/列表的影响；preventScroll 避免聚焦时跳动。
  */
@@ -154,6 +165,11 @@ function replayTour(): void {
               <span class="help-keys"><span class="help-key">{{ row.keys }}</span></span>
               <span class="help-desc">{{ row.desc }}</span>
             </div>
+          </section>
+          <!-- 鼠标操作：与引导里的假鼠标演示互为对照 -->
+          <section class="help-section">
+            <h4>{{ t('help.sectionMouse') }}</h4>
+            <p v-for="tip in mouseTips" :key="tip" class="help-mouse-tip">{{ tip }}</p>
           </section>
           <div class="help-tips">
             <p>{{ t('help.searchHint') }}</p>
@@ -248,6 +264,27 @@ function replayTour(): void {
 
 .help-desc {
   color: var(--sm-text);
+}
+
+/* 鼠标操作说明：无键位的圆点列表，节奏与快捷键行区分开 */
+.help-mouse-tip {
+  margin: 0;
+  padding: 3px 0 3px 14px;
+  position: relative;
+  font-size: var(--sm-font-s);
+  line-height: 1.5;
+  color: var(--sm-text);
+}
+
+.help-mouse-tip::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 11px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--sm-text-3);
 }
 
 .help-tips {

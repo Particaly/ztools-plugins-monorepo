@@ -137,10 +137,20 @@ watch(
 
 // ---- 高度管理：所有视图统一窗口高度（首页/编辑/设置/数据一致，切换不跳动） ----
 
-/** 插件窗口高度（px）；取原各视图最大值，保证编辑器与完整列表模式都放得下。 */
-const PLUGIN_HEIGHT = 580
+/** 插件窗口高度（px）；列表视图取原各视图最大值，保证编辑器与完整列表模式都放得下。 */
+const LIST_HEIGHT = 580
+/** 编辑器视图独立高度：长文写作需要更高的正文区（编辑时临时拉伸窗口，保存/退出回落）。 */
+const EDITOR_HEIGHT = 640
 
-platform.setExpendHeight(PLUGIN_HEIGHT)
+platform.setExpendHeight(LIST_HEIGHT)
+
+// 编辑视图单独抬高：正文区不再局促；离开编辑器回落到列表高度（视图切换即触发）
+watch(
+  () => store.state.view,
+  (view) => {
+    platform.setExpendHeight(view === 'editor' ? EDITOR_HEIGHT : LIST_HEIGHT)
+  }
+)
 
 // 视图切换过渡（out-in）会延迟新视图挂载，聚焦改在过渡完成后执行
 function onViewEntered(): void {

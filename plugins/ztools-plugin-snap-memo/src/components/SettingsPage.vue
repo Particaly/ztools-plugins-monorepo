@@ -5,20 +5,66 @@
  * 皮肤选择器是缩略预览：每个小样用自身的 data-skin / data-theme 渲染，直接看到该皮肤的
  * 纸色、边框粗细、圆角与选中态，不靠文字猜。
  * 图片 OCR：开关。识别走 ZTools「提供商」中设为默认的 OCR 提供商（宿主 ztools.ocr）。
- * 智能快捷复制：总开关 + 各识别类型开关 + AI 辅助识别（宿主 ztools.ai 缺失时禁用）。
+ * 智能快捷复制：总开关 + 各识别类型开关
+ * + 地址识别模型（本地 addr_extractor.node，首次启用「地址」类型时下载到 pluginData；
+ *   下载/校验期间「地址」开关只算「已开启待生效」，停在半途转圈，就绪后才完全展开）。
  * 序号快贴修饰键：Alt / Ctrl / Shift / Win(⌘)，切换后键帽触发与提示文案同步变化。
  */
 import { platform } from '../platform'
 import type { AppStore } from '../store/appStore'
 import { QUICK_KEY_MODIFIERS, SKINS, type SkinId } from '../core/types'
 import { quickModifierKeyLabel } from '../core/quickKeys'
-import { SMART_COPY_TYPES, SMART_COPY_TYPE_LABEL_KEY } from '../core/smartCopy/types'
+import { SMART_COPY_TYPES, SMART_COPY_TYPE_LABEL_KEY, type SmartCopyType } from '../core/smartCopy/types'
 import { t } from '../i18n/zh-CN'
 
-defineProps<{ store: AppStore }>()
+const props = defineProps<{ store: AppStore }>()
 
 const ocrAvailable = platform.ocr !== null
-const aiAvailable = platform.ai !== null
+/** 地址模型依赖宿主 preload（原生模块下载/加载）；浏览器开发态为 null。 */
+const addrModelAvailable = platform.addressModel !== null
+
+/** 字节 → MB（一位小数）：设置页体积展示用。 */
+function megabytes(bytes: number): string {
+  return (bytes / 1048576).toFixed(1)
+}
+
+/** 模型状态一句话说明（下载中显示百分比，校验中/加载失败/本平台无产物各说各的）。 */
+function addrModelHint(): string {
+  const m = props.store.state.addrModel
+  if (!addrModelAvailable) return t('smartCopy.addressModelUnavailable')
+  // 当前平台-架构在 release 里没有产物（如 win32-arm64 / linux-arm64）：能力整体停用
+  if (!m.supported) return t('smartCopy.addressModelUnsupported', { target: m.target })
+  if (m.phase === 'downloading') return t('smartCopy.addressModelDownloading', { percent: m.percent })
+  // 「校验中」排在 loadError 之前：这一阶段还没收尾，提前报失败会自相矛盾
+  if (m.phase === 'verifying') return t('smartCopy.addressModelVerifying')
+  if (m.loadError) return t('smartCopy.addressModelLoadFailed', { detail: m.loadError })
+  if (m.ready) return t('smartCopy.addressModelReady', { size: megabytes(m.bytes), version: m.version })
+  if (m.phase === 'error' && m.error) return t('smartCopy.addressModelDownloadFailed', { detail: m.error })
+  return t('smartCopy.addressModelMissing')
+}
+
+/** 进度条是否显示：传输中与校验中都属于「安装还没完」。 */
+function modelBusy(): boolean {
+  const phase = props.store.state.addrModel.phase
+  return phase === 'downloading' || phase === 'verifying'
+}
+
+/**
+ * 该类型开关是否「已开启但还没生效」：地址类型要等本地模型下载并校验完成，
+ * 期间开关只停在半途转圈，就绪后才滑到最右（避免「开着却什么也不识别」）。
+ */
+function isTypePending(type: SmartCopyType): boolean {
+  if (type !== 'address') return false
+  if (!props.store.state.settings.smartCopy.types.address) return false
+  const phase = props.store.state.addrModel.phase
+  return phase === 'checking' || phase === 'downloading' || phase === 'verifying'
+}
+
+/** 该类型开关是否不可用：地址类型依赖本地模型，本平台没有产物时直接置灰。 */
+function isTypeDisabled(type: SmartCopyType): boolean {
+  if (type !== 'address') return false
+  return !props.store.state.addrModel.supported
+}
 
 /** 皮肤 id → 文案键：设置页与预览小样共用。 */
 const SKIN_LABEL_KEY: Record<SkinId, string> = {
@@ -234,7 +280,12 @@ const SKIN_LABEL_KEY: Record<SkinId, string> = {
           <span class="row-hint">{{ t('settingsPage.recordUsageHint') }}</span>
         </div>
         <div class="row-control">
-          <button class="sm-btn small" :disabled="!store.state.memos.some((m) => m.useCount > 0)" @click="store.actions.clearUsage()">
+          <!-- 清空使用记录影响智能排序数据，与删除操作同一标准：先弹应用内危险确认 -->
+          <button
+            class="sm-btn small"
+            :disabled="!store.state.memos.some((m) => m.useCount > 0)"
+            @click="store.actions.requestConfirm(t('settingsPage.clearUsageConfirm'), () => store.actions.clearUsage(), { danger: true })"
+          >
             {{ t('settingsPage.clearUsage') }}
           </button>
           <button
@@ -288,30 +339,77 @@ const SKIN_LABEL_KEY: Record<SkinId, string> = {
           <span class="type-label">{{ t(SMART_COPY_TYPE_LABEL_KEY[type]) }}</span>
           <button
             class="sm-switch"
-            :class="{ on: store.state.settings.smartCopy.types[type] }"
+            :class="{ on: store.state.settings.smartCopy.types[type], loading: isTypePending(type) }"
             role="switch"
             :aria-checked="store.state.settings.smartCopy.types[type]"
+            :aria-busy="isTypePending(type)"
             :aria-label="t(SMART_COPY_TYPE_LABEL_KEY[type])"
-            :disabled="!store.state.settings.smartCopy.enabled"
+            :disabled="!store.state.settings.smartCopy.enabled || isTypeDisabled(type)"
             @click="store.actions.toggleSmartCopyType(type, !store.state.settings.smartCopy.types[type])"
           />
         </div>
       </div>
 
-      <div class="row">
-        <div class="row-text">
-          <span class="row-label">{{ t('smartCopy.llmEnabled') }}</span>
-          <span class="row-hint">{{ aiAvailable ? t('smartCopy.llmHint') : t('smartCopy.llmUnavailable') }}</span>
+      <!-- 地址识别模型：不随安装包分发，首次启用「地址」类型时自动下载到 pluginData；
+           这里展示体积/进度并提供重试与删除，删除后开关会自动关掉 -->
+      <div class="model-block">
+        <div class="row model-row">
+          <div class="row-text">
+            <span class="row-label">{{ t('smartCopy.addressModel') }}</span>
+            <span class="row-hint">{{ addrModelHint() }}</span>
+            <span v-if="!store.state.addrModel.loadError && store.state.addrModel.supported" class="row-hint">
+              {{ t('smartCopy.addressModelHint') }}
+            </span>
+          </div>
+          <div class="row-control">
+            <button
+              v-if="store.state.addrModel.phase === 'downloading'"
+              class="sm-btn small"
+              @click="store.actions.cancelAddrModelDownload()"
+            >
+              {{ t('smartCopy.addressModelCancel') }}
+            </button>
+            <template v-else-if="addrModelAvailable && store.state.addrModel.supported">
+              <button
+                v-if="store.state.addrModel.ready"
+                class="sm-btn small"
+                @click="store.actions.removeAddrModel()"
+              >
+                {{ t('smartCopy.addressModelRemove') }}
+              </button>
+              <button
+                v-else
+                class="sm-btn small"
+                @click="store.actions.downloadAddrModel()"
+              >
+                {{
+                  store.state.addrModel.installedVersion || store.state.addrModel.loadError
+                    ? t('smartCopy.addressModelRetry')
+                    : t('smartCopy.addressModelDownload')
+                }}
+              </button>
+            </template>
+            <!-- 本平台无产物但磁盘上还留着旧文件（历史版本下过）：给个删除入口清理 -->
+            <button
+              v-else-if="addrModelAvailable && store.state.addrModel.bytes > 0"
+              class="sm-btn small"
+              @click="store.actions.removeAddrModel()"
+            >
+              {{ t('smartCopy.addressModelRemove') }}
+            </button>
+          </div>
         </div>
-        <button
-          class="sm-switch"
-          :class="{ on: store.state.settings.smartCopy.llmEnabled }"
-          role="switch"
-          :aria-checked="store.state.settings.smartCopy.llmEnabled"
-          :aria-label="t('smartCopy.llmEnabled')"
-          :disabled="!aiAvailable"
-          @click="store.actions.patchSmartCopySettings({ llmEnabled: !store.state.settings.smartCopy.llmEnabled })"
-        />
+        <div
+          v-if="modelBusy()"
+          class="model-progress"
+          :class="{ verifying: store.state.addrModel.phase === 'verifying' }"
+          role="progressbar"
+          :aria-valuenow="store.state.addrModel.percent"
+          aria-valuemin="0"
+          aria-valuemax="100"
+        >
+          <span class="model-progress-bar" :style="{ width: `${store.state.addrModel.percent}%` }" />
+        </div>
       </div>
     </div>
   </section>
@@ -514,5 +612,46 @@ const SKIN_LABEL_KEY: Record<SkinId, string> = {
 
 .type-label {
   font-size: var(--sm-font-xs);
+}
+
+/* ---- 地址识别模型 ----
+   状态行比普通行多一行说明（体积/进度/失败原因），进度条贴在该块底部 */
+.model-block {
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--sm-border);
+}
+
+.model-block .model-row {
+  border-bottom: none;
+}
+
+.model-progress {
+  height: 3px;
+  margin: 0 0 8px;
+  border-radius: 2px;
+  background: var(--sm-hover);
+  overflow: hidden;
+}
+
+.model-progress-bar {
+  display: block;
+  height: 100%;
+  background: var(--sm-accent);
+  transition: width var(--sm-dur-fast) var(--sm-ease-out);
+}
+
+/* 校验中：字节已收齐（条满），但安装还没完——让条呼吸起来，别像卡死在 100% */
+.model-progress.verifying .model-progress-bar {
+  animation: sm-model-verifying 1.1s var(--sm-ease-in-out) infinite;
+}
+
+@keyframes sm-model-verifying {
+  0%,
+  100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 </style>

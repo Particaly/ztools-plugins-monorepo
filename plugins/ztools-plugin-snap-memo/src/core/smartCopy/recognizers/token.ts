@@ -1,5 +1,5 @@
 /**
- * 密钥/哈希识别器：全部命中标记 sensitive（只在本地处理，所在片段绝不送 LLM）。
+ * 密钥/哈希识别器：全部命中标记 sensitive（只在本地处理，所在片段不参与任何远程调用）。
  * 三类形态——
  * 1. 品牌前缀密钥：OpenAI sk-、GitHub ghp_/gho_/ghu_/ghs_/ghr_/github_pat_、Slack xox*、
  *    AWS AKIA、Google AIza、GitLab glpat、JWT（三段 eyJ 开头的 base64url）；

@@ -236,8 +236,7 @@ function sanitizeSmartCopy(raw: unknown): SmartCopySettings {
   }
   return {
     enabled: asBool(r.enabled, base.enabled),
-    types,
-    llmEnabled: asBool(r.llmEnabled, base.llmEnabled)
+    types
   }
 }
 

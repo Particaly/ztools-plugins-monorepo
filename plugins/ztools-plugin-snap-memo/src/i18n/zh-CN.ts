@@ -21,6 +21,7 @@ export const zhCN = {
   emptySeed: '导入示例',
   noResultTitle: '没有匹配的备忘',
   noResultNew: '把「{query}」存为备忘',
+  searchSyntaxHint: '#标签 · @分组 · -排除 · "精确短语" · huiyi',
   toasts: {
     copied: '已复制，请手动粘贴',
     copiedCode: '代码已复制',
@@ -82,6 +83,7 @@ export const zhCN = {
   editor: {
     title: '标题（可选）',
     titlePlaceholder: '无标题',
+    ariaPanel: '备忘编辑器',
     badgeNew: '新建',
     badgeEdit: '编辑',
     content: '内容（支持占位符）',
@@ -153,8 +155,10 @@ export const zhCN = {
     recordUsage: '记录使用情况',
     recordUsageHint: '用于智能排序；关闭后可清空已有记录',
     clearUsage: '清空使用记录',
+    clearUsageConfirm: '清空全部使用记录？智能排序将退回默认顺序，且无法恢复。',
     imageOcr: '图片文字识别（OCR）',
-    imageOcrHint: '开启后保存图片备忘时自动调用 ZTools 默认 OCR 提供商（如微信 OCR）识别图中文字，识别结果可被搜索到',
+    imageOcrHint:
+      '开启后保存图片备忘时自动调用 ZTools 默认 OCR 提供商（如微信 OCR）识别图中文字，识别结果可被搜索到',
     ocrUnavailable: '当前宿主不支持 OCR 提供商（需在 ZTools「设置 → 提供商」中启用），无法识别图片文字'
   },
   dataPage: {
@@ -167,9 +171,11 @@ export const zhCN = {
     exportCsv: '导出 CSV',
     importJson: '导入 JSON',
     importText: '导入文本 / 其他格式',
-    importTextHint: '支持：本应用导出的 CSV / Markdown、纯文本（空行分段）、Espanso（.yml）；JSON 入口支持 Alfred snippets',
+    importTextHint:
+      '支持：本应用导出的 CSV / Markdown、纯文本（空行分段）、Espanso（.yml）；JSON 入口支持 Alfred snippets',
     importMqp: '从备忘快贴导入',
-    importMqpHint: '只读提取本机 ZTools 数据库里「备忘快贴」插件的文字与图片记录（含标签、置顶、使用次数），走下方预览合并导入',
+    importMqpHint:
+      '只读提取本机 ZTools 数据库里「备忘快贴」插件的文字与图片记录（含标签、置顶、使用次数），走下方预览合并导入',
     selectGroupFirst: '先在上方选择一个分组',
     importPreviewTitle: '导入预览',
     importMerge: '合并（按 ID 与内容去重，本地较新时保留本地）',
@@ -180,16 +186,19 @@ export const zhCN = {
     planSummary: '将新增 {add} 条、更新 {update} 条、跳过 {skip} 条；新增分组 {groups} 个',
     groupRenamed: '{count} 个分组重名，已自动改名',
     backupTitle: '自动备份',
-    backupHint: '批量操作前自动保留快照（最近一份，最多 500 条）。快照只记图片的引用、不含像素：图片文件留在图片目录，恢复快照后照常显示',
+    backupHint:
+      '批量操作前自动保留快照（最近一份，最多 500 条）。快照只记图片的引用、不含像素：图片文件留在图片目录，恢复快照后照常显示',
     backupRestore: '恢复上次备份',
     backupAt: '备份时间：{time}',
     backupNone: '暂无备份',
     backupTruncatedWarn: '注意：该备份不完整——当时超过 500 条，仅保留了前 500 条；快照之后新建的条目不受影响',
-    backupImagesLostWarn: '恢复会移除快照之外、且早于快照创建的条目，它们的图片文件在下次启动时回收；快照内条目的图片不受影响',
+    backupImagesLostWarn:
+      '恢复会移除快照之外、且早于快照创建的条目，它们的图片文件在下次启动时回收；快照内条目的图片不受影响',
     backupImagesLostWarnLegacy: '图片像素存在数据库里、不在快照中：恢复后，此前被删除的图片备忘无法还原图片',
     storageTitle: '数据存放',
     storageText: '文字、分组与设置存放在 ZTools 数据库，随宿主同步。',
-    storageImages: '图片按内容哈希存成文件（同一张图只存一份），只在本机：不进数据库，也不随同步。换设备时请用「导出 JSON」→「导入 JSON」搬移，JSON 里带图片像素。',
+    storageImages:
+      '图片按内容哈希存成文件（同一张图只存一份），只在本机：不进数据库，也不随同步。换设备时请用「导出 JSON」→「导入 JSON」搬移，JSON 里带图片像素。',
     storagePath: '图片目录',
     storageCopyPath: '复制路径',
     storageUnavailable: '当前宿主没有提供插件数据目录：图片暂存数据库附件（不随同步）。'
@@ -210,6 +219,7 @@ export const zhCN = {
     new: '新建',
     edit: '编辑',
     pin: '置顶',
+    duplicate: '创建副本',
     del: '删除',
     settings: '设置',
     batch: '多选',
@@ -358,6 +368,12 @@ export const zhCN = {
     title: '键盘快捷键',
     close: '关闭',
     sectionList: '列表',
+    sectionMouse: '鼠标操作',
+    mouseContextmenu: '右键条目：弹出操作菜单（复制 / 编辑 / 置顶 / 创建副本 / 删除）',
+    mousePeek: '悬浮缩略图：弹出快览浮层，浮层内可复制、全屏、独立悬浮窗或系统打开',
+    mouseChip: '点代码片 / 智能片段 / 敏感遮罩：内容立即进剪贴板',
+    mouseThumb: '点缩略图：直接全屏查看（展开看大图用条目右上角箭头）',
+    mouseTag: '点标签：按该标签筛选；悬浮标签片刻后出现删除钮',
     sectionEdit: '编辑',
     sectionGlobal: '全局',
     rowNav: '↑ / ↓',
@@ -376,7 +392,7 @@ export const zhCN = {
     rowQuickNumDesc:
       '粘贴第 N 个可复制内容（按住 {quickMod} 显示序号，主键盘与小键盘数字均可，{quickMod}+单击片段同样直接粘贴）',
     rowTab: 'Tab / ⇧+Tab',
-    rowTabDesc: '切换分组',
+    rowTabDesc: '切换分组（焦点在输入框或按钮上时 Tab 恢复原生移动）',
     rowSpace: 'Space',
     rowSpaceDesc: '多选模式下切换选中条目',
     rowDelete: 'Delete / Backspace',
@@ -400,8 +416,7 @@ export const zhCN = {
     rowIndent: 'Tab / ⇧+Tab',
     rowIndentDesc: '正文缩进 / 减少缩进（单击正文或开始输入后生效；Esc 退出缩进模式，Tab 恢复切换控件）',
     rowSecret: '{mod}+⇧+S',
-    rowSecretDesc:
-      '把选中的正文标记为敏感内容（列表里遮罩显示，点一下可复制明文；再次按下取消标记）',
+    rowSecretDesc: '把选中的正文标记为敏感内容（列表里遮罩显示，点一下可复制明文；再次按下取消标记）',
     rowUndo: '{mod}+Z',
     rowUndoDesc: '撤销上一步（删除等可撤销操作）',
     rowBatch: '{mod}+A',
@@ -432,12 +447,25 @@ export const zhCN = {
     demoHold: '按住 {quickMod} 试试',
     demoHeld: '编号出来了',
     demoNote: '按数字键，松手就贴',
-    welcomeTitle: '搜索、选中、回车',
-    welcomeBody: '把常用的文字、链接和命令存在这里。用的时候按这三步，内容会贴到唤起插件前的那个窗口。',
+    mouseScene: {
+      contextmenu: '右键条目 → 操作菜单',
+      peek: '悬浮缩略图 → 快览浮层',
+      codechip: '点代码片 → 即复制'
+    },
+    mouseSceneNote: {
+      contextmenu: '复制、编辑、置顶、删除都在右键菜单里',
+      peek: '悬浮看大图，浮层内可直接复制或全屏',
+      codechip: '地址、命令、代码点一下就进剪贴板'
+    },
+    mouseTitle: '鼠标也能快：右键、悬浮、一点即复制',
+    mouseBody: '右键条目弹出操作菜单；悬浮缩略图看快览；代码片、链接、命令点一下即复制。',
+    mouseNote: '新手引导里是演示，列表里照做即可',
+    welcomeTitle: '顶部搜索框，快速找到目标',
+    welcomeBody: '搜索时按住任意修饰键可暂时把焦点交给插件界面，此时可触发其他单体快捷键。',
     welcomeNote: '→ 下一步 · ← 上一步 · Esc 退出',
-    findTitle: '输入就筛，↑↓ 就选',
-    findBody: '标题、正文、标签、分组都能搜，拼音全拼和首字母也行。↑↓ 换选中，带描边的那条是当前项。',
-    findNote: 'Tab 切分组，Home / End 跳首尾',
+    findTitle: '方向键可控制高亮选择，键盘优先',
+    findBody: '上下切换选中项，{quickMod} + / - 展开收起项，按住 {quickMod} 可快捷粘贴目标',
+    findNote: '列表空白处 Tab 切分组 · Home / End 跳首尾',
     pasteTitle: '回车，贴到刚才那个窗口',
     pasteBody: '不用先复制，也不用切窗口。⇧+回车只复制，不粘贴。',
     pasteNote: '底栏列着当前可用的键，忘了看一眼',
@@ -448,7 +476,8 @@ export const zhCN = {
     newBody: '复制了想留的内容，按 {mod}+N 直接存；改已有的按 {mod}+E。',
     newNote: '编辑器里 {mod}+回车 保存，Esc 退出',
     moreTitle: '设置和导入导出都在「更多」',
-    moreBody: '分组管理也在里面，F1 打开快捷键表。给备忘设了触发词，在 ZTools 主搜索栏输入并回车就能贴，不用开这个界面。',
+    moreBody:
+      '分组管理也在里面，F1 打开快捷键表。给备忘设了触发词，在 ZTools 主搜索栏输入并回车就能贴，不用开这个界面。',
     moreNote: '搜索支持 #标签 · @分组 · "精确短语" · -排除词'
   },
   image: {
@@ -479,11 +508,25 @@ export const zhCN = {
   },
   smartCopy: {
     section: '智能快捷复制',
-    masterHint:
-      '自动识别便签里值得一键复制的内容（仅展示层标记，不改原文；`反引号` 手动标记始终优先）',
-    llmEnabled: 'AI 辅助识别',
-    llmHint: '规则未命中的片段交给 ZTools 默认 AI 模型辅助识别（仅发送片段文本，密码/密钥类不出本地）',
-    llmUnavailable: '当前 ZTools 宿主未提供 AI 能力，无法开启',
+    masterHint: '自动识别便签里值得一键复制的内容（仅展示层标记，不改原文；`反引号` 手动标记始终优先）',
+    addressModel: '地址识别模型',
+    addressModelHint: '本地模型（约 19MB），从文本里提取完整收货/办公地址；完全离线运行，文本不出本机',
+    addressModelMissing: '未下载，开启「地址」类型时会先下载',
+    addressModelDownloading: '正在下载 {percent}%…',
+    addressModelVerifying: '下载完成，正在校验并加载…',
+    addressModelVerifyTimeout: '模型已下载，但安装校验超时，请重试',
+    addressModelReady: '已就绪（{size}MB），版本 {version}',
+    addressModelLoadFailed: '已下载但无法加载：{detail}',
+    addressModelUnavailable: '当前 ZTools 宿主未提供 preload 能力，无法使用本地模型',
+    addressModelUnsupported: '当前平台（{target}）暂无模型产物，地址识别不可用（模型按平台-架构分别发布）',
+    addressModelDownload: '下载',
+    addressModelRetry: '重新下载',
+    addressModelCancel: '取消下载',
+    addressModelRemove: '删除模型',
+    addressModelRemoveConfirm: '删除后「地址」类型将失效，需要重新下载才能恢复。确定删除？',
+    addressModelDownloaded: '地址识别模型已就绪',
+    addressModelDownloadFailed: '模型下载失败：{detail}',
+    addressModelRemoved: '地址识别模型已删除',
     type: {
       url: '链接',
       email: '邮箱',
@@ -495,6 +538,7 @@ export const zhCN = {
       token: '密钥/哈希',
       otp: '验证码',
       tracking: '单号',
+      address: '地址',
       keyValue: '键值对',
       mixed: '单行串'
     },

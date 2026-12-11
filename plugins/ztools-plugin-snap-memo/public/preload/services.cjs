@@ -12,6 +12,9 @@
  *   读写删列都只认「64 位十六进制哈希 + 白名单扩展名」这一个形状（见下方图片文件存储段）；
  * - 字体缓存：扩展名白名单（woff2/woff/ttf/otf），下载内容校验字体魔数，网络仅访问
  *   渲染层传入的 npmmirror / jsDelivr 字体源（见 src/core/fonts.ts 清单）；
+ * - 地址识别模型（addr_extractor.node）：下载地址与版本来自 plugin.json 的 nativeAddr，
+ *   下载前对 github.com 走镜像竞速加速，落盘在渲染层传入的 pluginData 目录；
+ *   下载产物按「临时文件 → 校验 → rename」安装，加载走 require（N-API，ABI 稳定）；
  * - 跨插件数据提取：只读打开宿主本地 LMDB（复用宿主自带 lmdb 模块），读取范围限定
  *   指定插件的命名空间前缀，绝不写入（见下方 readHostPluginData）。
  * 注意：本 preload 不提供「任意文件」能力的承诺边界如上；渲染层被注入脚本攻击时的
@@ -660,6 +663,842 @@ async function ensureFontFiles(items) {
   return results
 }
 
+// ---- 地址识别模型（addr_extractor.node：从文本中提取地址信息）----
+// 与字体缓存同一策略：二进制不随安装包分发，首次启用时下载到宿主 pluginData 目录，
+// 之后由 require 加载（N-API 模块，跨 Electron 版本 ABI 稳定）。差异点：
+// - 目标在 GitHub Release，国内直连不稳：下载前先「镜像竞速」挑最快的加速前缀
+//   （gh-proxy 系列，与 f-provider 同款做法），全部失败/超时回退直连，保证不卡死；
+// - 19MB+ 走流式写盘并上报进度（字体那种先攒内存再原子写不合适），但仍是
+//   「临时文件 → 校验 → rename」：中途失败/取消不会留下半截文件被误认为就绪；
+// - 下载地址、文件名与版本来自 plugin.json 的 nativeAddr 配置（见 readAddrModelConfig），
+//   版本号变化即视为需要重新下载（旁挂同名 .json 记录已装版本）。
+//   **不校验 sha256**：产物发布在同一个固定 tag/文件名下，更新时直接覆盖同名资产，
+//   把哈希钉进 plugin.json 只会让「资产已更新」变成「老客户端全部下载失败」；
+//   完整性靠体积下限 + 平台魔数 + require 试加载三道实际检测，足够拦住半截文件与错产物。
+// 平台分发：原生模块必须按「平台 + 架构」各编一份（Mach-O / PE / ELF 互不通用，N-API 的
+// ABI 稳定只跨 Node 版本、不跨系统），所以 nativeAddr.targets 以 `${platform}-${arch}` 为键
+// （win32-x64 / darwin-arm64 / darwin-x64 / linux-x64）；当前平台没有对应产物时明确标记
+// 「不支持」，不下载也不假装可用。旧的扁平结构与 { win, mac } 分组仍兼容。
+
+/** 地址模型文件大小上限（下载中断/源异常时的兜底，避免磁盘被写满）。 */
+const ADDR_MODEL_MAX_BYTES = 96 * 1024 * 1024
+/** 地址模型文件大小下限：比这还小说明下到的是错误页/残缺文件。 */
+const ADDR_MODEL_MIN_BYTES = 1024 * 1024
+/** 地址模型默认文件名（require 认扩展名，必须保持 .node；仅旧版扁平配置的兜底）。 */
+const ADDR_MODEL_DEFAULT_FILE = 'addr_extractor.node'
+
+/**
+ * GitHub 下载加速前缀（竞速选最快）：格式为「前缀 + 完整原始 URL」，如
+ * https://v6.gh-proxy.org/https://github.com/o/r/releases/download/tag/f.zip
+ */
+const GH_PROXY_HOSTS = [
+  'https://gh-proxy.org/',
+  'https://v4.gh-proxy.org/',
+  'https://v6.gh-proxy.org/',
+  'https://cdn.gh-proxy.org/'
+]
+/** 单个镜像探测的超时（毫秒）：超过即放弃该镜像，全部超时则回退直连。 */
+const GH_PROXY_RACE_TIMEOUT_MS = 8000
+
+/** 插件根目录（preload 位于 <pluginRoot>/preload/services.cjs；asar 内也能同步读）。 */
+function pluginRootDir() {
+  return path.join(__dirname, '..')
+}
+
+/** 当前平台-架构键（与 release 产物命名一致，如 win32-x64）。 */
+function currentAddrTarget() {
+  return `${process.platform}-${process.arch}`
+}
+
+/**
+ * 读取 plugin.json 的 nativeAddr 配置块（结果缓存）。
+ * 优先级：targets[`${platform}-${arch}`] > 旧的 { win, mac } 分组 > 扁平结构。
+ * 返回 { supported, target, fileName, downloadUrl, version, minBytes }；
+ * supported=false 表示当前平台没有产物（如 win32-arm64 / linux-arm64），调用方应停用能力。
+ */
+let addrModelConfigCache = null
+function readAddrModelConfig() {
+  if (addrModelConfigCache) return addrModelConfigCache
+  let raw = {}
+  try {
+    raw = JSON.parse(fs.readFileSync(path.join(pluginRootDir(), 'plugin.json'), 'utf8')) || {}
+  } catch (e) {
+    console.error('[snap-memo] 读取 plugin.json 失败，地址模型使用默认配置', e)
+  }
+  const block = (raw && raw.nativeAddr) || {}
+  const target = currentAddrTarget()
+  const targets = block && typeof block.targets === 'object' && block.targets ? block.targets : null
+  let picked = {}
+  let supported = true
+  if (targets) {
+    picked = targets[target] || {}
+    supported = Boolean(targets[target])
+  } else {
+    // 旧结构：按 { win, mac } 分组优先，其次扁平；这种结构对任何平台都视为「有产物」
+    const platformKey = process.platform === 'darwin' ? 'mac' : 'win'
+    picked = block && (block.mac || block.win) ? block[platformKey] || {} : block
+  }
+  const fileName =
+    typeof picked.fileName === 'string' && /^[A-Za-z0-9._-]+\.node$/.test(picked.fileName)
+      ? picked.fileName
+      : ADDR_MODEL_DEFAULT_FILE
+  addrModelConfigCache = {
+    supported,
+    target,
+    fileName,
+    downloadUrl: typeof picked.downloadUrl === 'string' && picked.downloadUrl ? picked.downloadUrl : '',
+    version:
+      typeof picked.version === 'string' && picked.version
+        ? picked.version
+        : typeof block.version === 'string' && block.version
+          ? block.version
+          : '0',
+    minBytes:
+      Number.isFinite(picked.minBytes) && picked.minBytes > 0
+        ? Math.min(Number(picked.minBytes), ADDR_MODEL_MAX_BYTES)
+        : Number.isFinite(block.minBytes) && block.minBytes > 0
+          ? Math.min(Number(block.minBytes), ADDR_MODEL_MAX_BYTES)
+          : ADDR_MODEL_MIN_BYTES
+  }
+  return addrModelConfigCache
+}
+
+/** 校验模型目录：非空绝对路径、无 NUL（与图片目录同口径）。 */
+function assertModelDir(dir) {
+  if (typeof dir !== 'string' || !dir.trim()) {
+    throw new Error('模型目录不能为空')
+  }
+  if (dir.includes('\0')) {
+    throw new Error('模型目录包含非法字符')
+  }
+  if (!path.isAbsolute(dir)) {
+    throw new Error('模型目录必须是绝对路径')
+  }
+}
+
+/** 模型旁挂元数据路径（记录已安装版本，用于判断配置升级后是否要重下）。 */
+function addrModelMetaPath(dir, cfg) {
+  return path.join(dir, `${cfg.fileName}.json`)
+}
+
+/** 读取旁挂元数据；不存在/坏 JSON 返回 null。 */
+function readAddrModelMeta(metaPath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch (e) {
+    return null
+  }
+}
+
+/** 已加载的地址模型句柄（require 结果 + 来源路径），避免每次识别重复 dlopen。 */
+let addrModule = null
+let addrModulePath = ''
+/** 最近一次加载失败的原因（文件在但 dlopen 失败时用于状态提示，如平台不匹配）。 */
+let addrModuleError = ''
+/** 上述失败对应的文件路径：只有与当前文件一致时才算「这份文件加载不了」。 */
+let addrModuleErrorPath = ''
+
+/**
+ * 卸载已加载的模型（覆盖文件/删除前调用，避免引用悬空）。
+ * 注意：这只清 JS 层的引用，OS 对 .node 文件的 dlopen 映射仍保留——Windows 上被
+ * 映射过的文件 unlink / rename-覆盖 都会 EPERM，覆盖与删除要靠「让位」改名自愈
+ * （见 evictAddrFile）。
+ */
+function unloadAddrModule() {
+  if (addrModule && addrModulePath) {
+    try {
+      delete require.cache[require.resolve(addrModulePath)]
+    } catch (e) {
+      /* 未进缓存或路径已消失，忽略 */
+    }
+  }
+  addrModule = null
+  addrModulePath = ''
+  addrModuleError = ''
+  addrModuleErrorPath = ''
+}
+
+/**
+ * 加载模型模块（惰性，只加载一次）。
+ * 失败时不抛错而是把原因记在 addrModuleError 里返回 null：识别链路按「无模型」降级。
+ * 加载前先查「是否静态依赖 node.exe」——那种产物一 require 就会把整个渲染进程带走
+ * （见 nativeHostConflict），所以宁可不加载。
+ */
+function loadAddrModule(filePath) {
+  if (addrModule && addrModulePath === filePath) return addrModule
+  // 同一份文件已加载失败过：直接复用失败结论，避免每次识别都重试一次 dlopen
+  if (addrModuleErrorPath === filePath && addrModuleError) return null
+  unloadAddrModule()
+  const conflict = nativeHostConflict(filePath)
+  if (conflict) {
+    addrModuleError = conflict
+    addrModuleErrorPath = filePath
+    console.error('[snap-memo] 拒绝加载地址模型：', filePath, conflict)
+    return null
+  }
+  try {
+    // 先清缓存再 require：文件被重新下载后必须拿到新实例
+    try {
+      delete require.cache[require.resolve(filePath)]
+    } catch (e) {
+      /* 首次加载无缓存条目，忽略 */
+    }
+    const mod = require(filePath)
+    if (!mod || typeof mod.extract !== 'function') {
+      throw new Error('模块未导出 extract 函数')
+    }
+    addrModule = mod
+    addrModulePath = filePath
+    addrModuleError = ''
+    addrModuleErrorPath = ''
+    return addrModule
+  } catch (e) {
+    addrModuleError = e instanceof Error ? e.message : String(e)
+    addrModuleErrorPath = filePath
+    console.error('[snap-memo] 地址模型加载失败', filePath, addrModuleError)
+    return null
+  }
+}
+
+/** 二进制形状 → 平台名（用于「平台不匹配」提示里说人话）。 */
+const BINARY_KIND_LABEL = { pe: 'Windows', macho: 'macOS', elf: 'Linux' }
+
+/**
+ * 按文件头魔数判定原生模块的产物平台（pe / macho / elf）：只读 4 字节，不 dlopen。
+ * 读不到或不是已知形状返回 ''（交给 dlopen 自己去报错）。
+ */
+function sniffBinaryKind(filePath) {
+  let fd = null
+  try {
+    fd = fs.openSync(filePath, 'r')
+    const head = Buffer.alloc(4)
+    if (fs.readSync(fd, head, 0, 4, 0) < 4) return ''
+    if (head[0] === 0x4d && head[1] === 0x5a) return 'pe' // 'MZ'：Windows PE/COFF
+    if (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) return 'elf'
+    const magic = head.readUInt32BE(0)
+    // Mach-O（含 32/64 位与大小端）与 fat/universal 头
+    if (magic === 0xfeedface || magic === 0xfeedfacf || magic === 0xcefaedfe || magic === 0xcffaedfe) return 'macho'
+    if (magic === 0xcafebabe || magic === 0xbebafeca) return 'macho'
+    return ''
+  } catch (e) {
+    return ''
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch (e) {
+        /* 关闭失败忽略 */
+      }
+    }
+  }
+}
+
+/** 当前平台需要的二进制形状。 */
+function expectedBinaryKind() {
+  if (process.platform === 'win32') return 'pe'
+  if (process.platform === 'darwin') return 'macho'
+  return 'elf'
+}
+
+/** 平台不匹配时的人话说明（下载路径与状态查询共用同一句）。 */
+function binaryMismatchReason(kind) {
+  return `模型二进制与当前平台不匹配：文件是 ${BINARY_KIND_LABEL[kind]} 产物，当前平台需要 ${
+    BINARY_KIND_LABEL[expectedBinaryKind()]
+  }`
+}
+
+/** 从文件里读一小段（不足则截断返回），PE 头解析用；不整文件读入，20MB 也不会抖。 */
+function readFileAt(fd, offset, length) {
+  if (offset < 0 || length <= 0) return Buffer.alloc(0)
+  const buf = Buffer.alloc(length)
+  const n = fs.readSync(fd, buf, 0, length, offset)
+  return n === length ? buf : buf.subarray(0, n)
+}
+
+/**
+ * 读 PE 的导入表，返回 { statics: [dll...], delayed: [dll...] }（DLL 名小写）。
+ * 只读头/节表/导入描述符/名字字符串这几段，不碰代码与数据；解析失败返回 null。
+ */
+function peImportDlls(filePath) {
+  let fd = null
+  try {
+    fd = fs.openSync(filePath, 'r')
+    const dos = readFileAt(fd, 0, 0x40)
+    if (dos.length < 0x40 || dos[0] !== 0x4d || dos[1] !== 0x5a) return null
+    const peOff = dos.readUInt32LE(0x3c)
+    const peHdr = readFileAt(fd, peOff, 24)
+    if (peHdr.length < 24 || peHdr.toString('latin1', 0, 4) !== 'PE\0\0') return null
+    const numSections = peHdr.readUInt16LE(6)
+    const optSize = peHdr.readUInt16LE(20)
+    const opt = readFileAt(fd, peOff + 24, Math.min(optSize, 240))
+    if (opt.length < 120) return null
+    const plus = opt.readUInt16LE(0) === 0x20b // PE32+
+    const ddOff = plus ? 112 : 96
+    const importRva = opt.readUInt32LE(ddOff + 8)
+    const delayRva = ddOff + 13 * 8 + 4 <= opt.length ? opt.readUInt32LE(ddOff + 13 * 8) : 0
+    const secTable = readFileAt(fd, peOff + 24 + optSize, numSections * 40)
+    const secs = []
+    for (let i = 0; i < numSections; i++) {
+      const o = i * 40
+      if (o + 40 > secTable.length) break
+      secs.push({
+        va: secTable.readUInt32LE(o + 12),
+        size: Math.max(secTable.readUInt32LE(o + 8), secTable.readUInt32LE(o + 16)),
+        raw: secTable.readUInt32LE(o + 20)
+      })
+    }
+    /** RVA → 文件偏移；落在任何节之外返回 -1。 */
+    const toOffset = (rva) => {
+      for (const s of secs) if (rva >= s.va && rva < s.va + s.size) return rva - s.va + s.raw
+      return -1
+    }
+    const readName = (rva) => {
+      const off = toOffset(rva)
+      if (off < 0) return ''
+      const raw = readFileAt(fd, off, 64)
+      let end = 0
+      while (end < raw.length && raw[end] !== 0) end++
+      return raw.toString('latin1', 0, end).toLowerCase()
+    }
+    const statics = []
+    const delayed = []
+    const importOff = importRva ? toOffset(importRva) : -1
+    for (let i = 0; importOff >= 0 && i < 64; i++) {
+      const d = readFileAt(fd, importOff + i * 20, 20)
+      if (d.length < 20) break
+      const nameRva = d.readUInt32LE(12)
+      if (!nameRva) break
+      statics.push(readName(nameRva))
+    }
+    const delayOff = delayRva ? toOffset(delayRva) : -1
+    for (let i = 0; delayOff >= 0 && i < 32; i++) {
+      const d = readFileAt(fd, delayOff + i * 32, 32)
+      if (d.length < 32) break
+      const nameRva = d.readUInt32LE(4)
+      if (!nameRva) break
+      delayed.push(readName(nameRva))
+    }
+    return { statics, delayed }
+  } catch (e) {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch (e) {
+        /* 关闭失败忽略 */
+      }
+    }
+  }
+}
+
+/**
+ * 检查原生模块是否「静态依赖 node.exe」——这类产物**只能在 node.exe 进程里加载**。
+ *
+ * 背景（真机踩过的坑，exitCode -36861 整进程崩）：node-gyp 默认把 napi_* 作为**静态导入**
+ * 写进导入表，DLL 名就是 `node.exe`。Electron 的宿主进程叫 electron.exe / ZTools.exe，
+ * 于是 Windows 会去 PATH 上找 `node.exe`——开发者机器上几乎必然有（C:\Program Files\nodejs），
+ * 加载进来的是**另一套运行时**，模型的 napi 调用落到那个 node.exe 的实现上、却拿着 Electron 的
+ * napi_env，一调用就访问违例，整个渲染进程直接消失（宿主日志「插件崩溃，已返回搜索页面」）。
+ * 正规 napi 构建（@napi-rs/cli、以及 qrcode-helper/lmdb/sharp 这些能用的插件）都是
+ * `/DELAYLOAD:node.exe` + node-gyp 自带的 `win_delay_load_hook`（把 node.exe 解析到**当前进程**），
+ * 导入表里只有「延迟加载」条目，因此不会有这个问题。
+ *
+ * 返回 '' 表示可以安全加载；否则返回给用户看的原因（不 require，避免崩进程）。
+ */
+function nativeHostConflict(filePath) {
+  const info = peImportDlls(filePath)
+  if (!info) return ''
+  const host = path.basename(process.execPath).toLowerCase()
+  if (host === 'node.exe') return '' // 本来就在 node 进程里，静态导入没问题
+  const staticNode = info.statics.includes('node.exe')
+  if (!staticNode) return ''
+  // 静态导入 + 延迟导入同时存在时以静态为准（静态的会先被解析）
+  return `该二进制静态依赖 node.exe，只能在 node 进程里加载；当前宿主是 ${host}，加载会让插件崩溃（需用 node-gyp / @napi-rs/cli 重新编译，它们会带 delay-load 钩子）`
+}
+
+/**
+ * 地址模型状态：真值来源 = 文件存在 + 旁挂元数据在 + 体积达标 + 已装版本与配置一致（不靠记忆）。
+ * 返回 { supported, target, ready, version, fileName, path, dir, bytes, installedVersion, loadError }；
+ * supported=false 表示当前平台-架构在 plugin.json 里没有对应产物（不下载、不假装可用）；
+ * loadError 在两种情况下有值：二进制形状与当前平台不符（只读文件头，不 dlopen，
+ * 所以重启插件后也不会「假就绪」），或文件已就绪但 require 失败。
+ */
+function addrModelStatus(dir) {
+  assertModelDir(dir)
+  const cfg = readAddrModelConfig()
+  const filePath = path.join(dir, cfg.fileName)
+  const meta = readAddrModelMeta(addrModelMetaPath(dir, cfg))
+  const status = {
+    supported: cfg.supported,
+    target: cfg.target,
+    ready: false,
+    version: cfg.version,
+    fileName: cfg.fileName,
+    path: filePath,
+    dir,
+    bytes: 0,
+    installedVersion: meta && typeof meta.version === 'string' ? meta.version : null,
+    loadError: ''
+  }
+  // 当前平台没有产物：不碰文件系统，交给渲染层按「平台不支持」展示
+  if (!cfg.supported) return status
+  try {
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile()) return status
+    status.bytes = stat.size
+    // 文件在、旁挂元数据不在 = 「删除」没删干净的孤儿（Windows 上被 dlopen 占用的文件
+    // unlink 会 EPERM；删除流程此时已把它让位成 stale 旁挂，这里是最后的兜底）。
+    // 这种不当作已安装，并顺手再删一次——下次启动时还没加载过它，这一步就真删掉了，
+    // 20MB 不会永远留着。
+    if (!status.installedVersion) {
+      try {
+        fs.unlinkSync(filePath)
+        status.bytes = 0
+      } catch (e) {
+        // 仍被占用（EPERM/EBUSY）：改名让位成 stale 旁挂，避免它被误认为可用模型，
+        // 也顺手清空目标路径；让位也失败就按「存在但未安装」如实上报
+        if (e && (e.code === 'EPERM' || e.code === 'EBUSY') && evictAddrFile(filePath)) {
+          status.bytes = 0
+        }
+      }
+      return status
+    }
+    status.ready = stat.size >= cfg.minBytes && status.installedVersion === cfg.version
+  } catch (e) {
+    return status
+  }
+  const kind = sniffBinaryKind(filePath)
+  if (kind && kind !== expectedBinaryKind()) {
+    status.ready = false
+    status.loadError = binaryMismatchReason(kind)
+    return status
+  }
+  // 静态依赖 node.exe 的产物在 Electron 里加载会崩进程：直接判不可用，别让 UI 去试
+  const conflict = nativeHostConflict(filePath)
+  if (conflict) {
+    status.ready = false
+    status.loadError = conflict
+    return status
+  }
+  if (status.ready && addrModuleErrorPath === filePath && addrModuleError) status.loadError = addrModuleError
+  return status
+}
+
+/**
+ * 清理同目录下不属于当前目标的模型文件：换过命名/平台后留下的旧产物（一份近 20MB），
+ * 以及被 dlopen 占用时「让位」出来的 stale 文件（见 evictAddrFile）。
+ * 只认 `addr_extractor*.node` 及其 `.json` / `.stale-*` 旁挂这一形状，
+ * 当前目标文件与其旁注跳过；返回删除个数。
+ */
+function pruneStaleAddrModelFiles(dir, cfg) {
+  const keep = new Set([cfg.fileName, `${cfg.fileName}.json`])
+  let names = []
+  try {
+    names = fs.readdirSync(dir)
+  } catch (e) {
+    return 0
+  }
+  let count = 0
+  for (const name of names) {
+    if (!/^addr_extractor[^\\/]*\.node(\.json|\.stale-\d+-\d+)?$/.test(name)) continue
+    if (keep.has(name)) continue
+    try {
+      fs.unlinkSync(path.join(dir, name))
+      count += 1
+    } catch (e) {
+      /* 被占用（如正被加载）就留着，下次再说 */
+    }
+  }
+  return count
+}
+
+/** 进行中的下载信号（{ aborted, reqs }）；同一时刻只允许一个下载。 */
+let addrDownloadSignal = null
+
+/**
+ * 把占用中的旧模型文件「让位」改名，给新文件腾出目标路径。
+ * Windows 实测：被 dlopen 映射过的文件 unlink / rename-覆盖 均 EPERM，但
+ * **rename 到另一个新路径可以成功**（rename 只改目录项，不碰文件的映射视图）。
+ * 让位后目标路径空出，新文件即可正常 rename 落位；旧文件本体留给
+ * pruneStaleAddrModelFiles / addrModelStatus 在下次启动（模块未加载时）再清。
+ * 返回让位后的路径；失败返回 ''（占用的不止是名字，连名字都改不动时无计可施）。
+ */
+function evictAddrFile(target) {
+  const stale = `${target}.stale-${process.pid}-${Date.now()}`
+  try {
+    fs.renameSync(target, stale)
+    return stale
+  } catch (e) {
+    return ''
+  }
+}
+
+/**
+ * 并发竞速选最快的加速镜像（仅对 github.com 域名启用）。
+ * 谁先返回响应头谁胜出并立即销毁其余请求；全部失败/超时回退原始 URL 直连。
+ */
+function pickFastestMirror(rawUrl, signal) {
+  if (signal && signal.aborted) return Promise.resolve(rawUrl)
+  let u
+  try {
+    u = new URL(rawUrl)
+  } catch (e) {
+    return Promise.resolve(rawUrl)
+  }
+  if (u.hostname !== 'github.com') return Promise.resolve(rawUrl)
+  const candidates = GH_PROXY_HOSTS.map((prefix) => prefix + rawUrl)
+  return new Promise((resolve) => {
+    let settled = false
+    const reqs = []
+    const timers = []
+    const finish = (url) => {
+      if (settled) return
+      settled = true
+      for (const t of timers) clearTimeout(t)
+      for (const r of reqs) {
+        try {
+          r.destroy()
+        } catch (e) {
+          /* 已结束 */
+        }
+      }
+      resolve(url)
+    }
+    for (const url of candidates) {
+      let parsed
+      try {
+        parsed = new URL(url)
+      } catch (e) {
+        continue
+      }
+      const req = https.get(parsed, { headers: { 'user-agent': 'snap-memo-addr-model' } }, (res) => {
+        const code = res.statusCode || 0
+        // 只有 2xx/3xx 才算胜出：镜像返回 404/403 时立刻放弃它，让其余镜像继续竞速
+        if (code >= 200 && code < 400) {
+          finish(url)
+          return
+        }
+        try {
+          res.resume()
+          req.destroy()
+        } catch (e) {
+          /* 已结束 */
+        }
+      })
+      req.on('error', () => {})
+      reqs.push(req)
+      timers.push(
+        setTimeout(() => {
+          try {
+            req.destroy()
+          } catch (e) {
+            /* 已结束 */
+          }
+        }, GH_PROXY_RACE_TIMEOUT_MS)
+      )
+    }
+    if (signal) {
+      signal.reqs = reqs
+      if (signal.aborted) {
+        finish(rawUrl)
+        return
+      }
+    }
+    // 全部探测结束（成功者已 finish，其余失败/超时）仍无胜者 → 直连
+    Promise.all(
+      reqs.map(
+        (r) =>
+          new Promise((res) => {
+            if (r.destroyed) return res()
+            r.on('close', () => res())
+            r.on('error', () => res())
+          })
+      )
+    ).then(() => {
+      if (!settled) finish(rawUrl)
+    })
+  })
+}
+
+/** 对 github.com 域名的下载地址套上加速前缀（竞速选最快）；其余域名原样返回。 */
+async function applyGhProxy(rawUrl, signal) {
+  let u
+  try {
+    u = new URL(rawUrl)
+  } catch (e) {
+    return rawUrl
+  }
+  if (u.hostname !== 'github.com') return rawUrl
+  return pickFastestMirror(rawUrl, signal)
+}
+
+/**
+ * 流式下载到本地文件：跟随 ≤5 次重定向（GitHub Release 会 302 到 CDN），
+ * 边下边写并上报 { loaded, total, percent }；超过上限或取消时中断并抛错。
+ */
+function downloadStreamTo(url, dest, onProgress, signal, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(new Error('下载已取消'))
+      return
+    }
+    let u
+    try {
+      u = new URL(url)
+    } catch (e) {
+      reject(new Error(`无效 URL：${url}`))
+      return
+    }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+      reject(new Error(`不支持的协议：${u.protocol}`))
+      return
+    }
+    if (redirectsLeft < 0) {
+      reject(new Error('重定向次数过多'))
+      return
+    }
+    const req = (u.protocol === 'https:' ? https : http).get(
+      u,
+      { headers: { 'user-agent': 'snap-memo-addr-model' } },
+      (res) => {
+        if (signal) signal.req = req
+        const status = res.statusCode || 0
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume()
+          downloadStreamTo(new URL(res.headers.location, u).toString(), dest, onProgress, signal, redirectsLeft - 1).then(
+            resolve,
+            reject
+          )
+          return
+        }
+        if (status < 200 || status >= 300) {
+          res.resume()
+          reject(new Error(`下载失败：HTTP ${status}`))
+          return
+        }
+        const total = Number(res.headers['content-length']) || 0
+        if (total > ADDR_MODEL_MAX_BYTES) {
+          res.resume()
+          reject(new Error(`模型文件超过 ${(ADDR_MODEL_MAX_BYTES / 1048576) | 0}MB 上限`))
+          return
+        }
+        let loaded = 0
+        const file = fs.createWriteStream(dest)
+        const fail = (err) => {
+          file.destroy()
+          reject(err)
+        }
+        res.on('data', (chunk) => {
+          loaded += chunk.length
+          if (loaded > ADDR_MODEL_MAX_BYTES) {
+            req.destroy()
+            fail(new Error(`模型文件超过 ${(ADDR_MODEL_MAX_BYTES / 1048576) | 0}MB 上限`))
+            return
+          }
+          if (onProgress) {
+            // 只在字节收齐时才报 100：四舍五入会让最后几 KB 提前变成 100%，
+            // 界面于是显示「正在下载 100%」却还没结束（看起来就是卡住）。
+            onProgress({ loaded, total, percent: total > 0 ? Math.min(100, Math.floor((loaded / total) * 100)) : 0 })
+          }
+        })
+        res.on('error', (err) => fail(err))
+        res.pipe(file)
+        file.on('error', (err) => fail(err))
+        file.on('finish', () => file.close(() => resolve({ loaded, total })))
+      }
+    )
+    req.setTimeout(DOWNLOAD_IDLE_TIMEOUT_MS, () => {
+      req.destroy(new Error('下载超时（60 秒无数据）'))
+    })
+    req.on('error', reject)
+  })
+}
+
+/**
+ * 下载地址模型到 dir（渲染层传入 pluginData 下的目录）：
+ * 镜像竞速 → 流式下载到临时文件 → 体积校验 → 原子 rename → 写旁挂版本文件。
+ * 不比对哈希（产物在同名资产上滚动更新，见文件头说明），完整性交给体积下限、
+ * 平台魔数与 require 试加载。
+ * onProgress({ loaded, total, percent }) 逐块回调；返回 { ok, status } 或 { ok:false, error, cancelled }。
+ */
+async function addrModelDownload(dir, onProgress) {
+  assertModelDir(dir)
+  const cfg = readAddrModelConfig()
+  // 当前平台-架构没有产物（如 win32-arm64）：直接说明，不去下一份用不了的二进制
+  if (!cfg.supported) {
+    return { ok: false, error: `当前平台（${cfg.target}）没有可用的模型产物` }
+  }
+  if (!cfg.downloadUrl) {
+    return { ok: false, error: `plugin.json 未配置 ${cfg.target} 的模型下载地址` }
+  }
+  // 取消上一次在途下载，避免两个写入抢同一个文件
+  if (addrDownloadSignal) addrDownloadSignal.aborted = true
+  const signal = { aborted: false, reqs: [], req: null }
+  addrDownloadSignal = signal
+  const target = path.join(dir, cfg.fileName)
+  const tmp = path.join(dir, `.${cfg.fileName}.part-${process.pid}-${Date.now()}`)
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    // 覆盖前卸载旧模块（只清 JS 引用；OS 对旧文件的 dlopen 映射卸不掉，
+    // 真撞上 EPERM 时由下面 rename 的让位重试自愈）
+    unloadAddrModule()
+    if (onProgress) onProgress({ loaded: 0, total: 0, percent: 0 })
+    const url = await applyGhProxy(cfg.downloadUrl, signal)
+    if (signal.aborted) throw new Error('下载已取消')
+    await downloadStreamTo(url, tmp, onProgress, signal)
+    const bytes = fs.statSync(tmp).size
+    if (bytes < cfg.minBytes) {
+      throw new Error(`下载内容仅 ${bytes} 字节，小于下限 ${cfg.minBytes} 字节（可能不是模型文件）`)
+    }
+    try {
+      fs.renameSync(tmp, target)
+    } catch (e) {
+      // Windows 上被 dlopen 映射过的旧文件 rename-覆盖不了（EPERM）。unloadAddrModule
+      // 只清了 JS 引用，OS 层面的文件映射还在。实测「让位」改名可以成功：
+      // 先把旧文件挪到 stale 名字腾出目标路径，再落新文件——不需要重启插件。
+      const stale = evictAddrFile(target)
+      if (!stale) {
+        // 连让位都失败（极少见）：给一句能照着做的提示，而不是把
+        // "operation not permitted, rename ..." 原样甩给用户
+        throw new Error(
+          `模型文件正被占用（本进程已加载过它），请重启插件后再下载：${e instanceof Error ? e.message : String(e)}`
+        )
+      }
+      try {
+        fs.renameSync(tmp, target)
+      } catch (e2) {
+        // 让位成功但落位仍失败：把旧文件挪回原位，不留「既没有新文件、旧文件又换了名」的悬空态
+        try {
+          fs.renameSync(stale, target)
+        } catch (e3) {
+          /* 旧文件回位也失败就只能保留 stale 旁挂（status 会按无模型处理） */
+        }
+        throw e2 instanceof Error ? e2 : new Error(String(e2))
+      }
+    }
+    fs.writeFileSync(
+      addrModelMetaPath(dir, cfg),
+      JSON.stringify({ version: cfg.version, bytes, downloadedAt: Date.now() }, null, 2),
+      'utf8'
+    )
+    // 新版落地之后再清旧命名/旧平台的残留产物（历史版本叫 addr_extractor.node）与
+    // 让位出来的 stale 文件，别白占 20MB；放在成功后清，是保证
+    // 「升级失败也不会连旧的可用文件一起丢掉」。本次刚让位的旧模块仍被映射着删不动，
+    // 留给下次启动（模块未加载时）的 prune/状态回查清掉
+    pruneStaleAddrModelFiles(dir, cfg)
+    // 先按文件头确认产物平台：拿错了平台的二进制（如 Windows 上装到 macOS 产物）就当场判失败，
+    // 不再往下 dlopen——既不白跑一次加载，也不会让设置页先报「已就绪」再翻脸
+    const kind = sniffBinaryKind(target)
+    if (kind && kind !== expectedBinaryKind()) {
+      return { ok: false, error: binaryMismatchReason(kind) }
+    }
+    // 再确认它不是「静态依赖 node.exe」的产物：那种文件在 Electron 里一 require 就崩整个插件
+    const conflict = nativeHostConflict(target)
+    if (conflict) {
+      return { ok: false, error: conflict }
+    }
+    // 这里**不** require 试加载：Windows 上 dlopen 会把文件映射进本进程，之后「删除模型」
+    // 删不掉、「重新下载」也覆盖不了它——但让位改名（evictAddrFile）可以成功，重下与删除
+    // 都靠它自愈，无需重启插件。可用性已经由平台魔数与 node.exe 导入表两项静态检查判定，
+    // 真正的加载留给首次识别（一次 ~300ms，之后走模块缓存），失败了也会由状态回查把原因
+    // 显示到设置页。
+    return { ok: true, status: addrModelStatus(dir) }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e)
+    if (signal.aborted || message === '下载已取消') return { ok: false, cancelled: true, error: '下载已取消' }
+    console.error('[snap-memo] 地址模型下载失败', message)
+    return { ok: false, error: message }
+  } finally {
+    addrDownloadSignal = null
+    try {
+      fs.unlinkSync(tmp)
+    } catch (e) {
+      /* 已 rename 或不存在 */
+    }
+  }
+}
+
+/** 取消进行中的地址模型下载。 */
+function addrModelCancel() {
+  if (!addrDownloadSignal) return false
+  addrDownloadSignal.aborted = true
+  for (const r of addrDownloadSignal.reqs) {
+    try {
+      r.destroy()
+    } catch (e) {
+      /* 已结束 */
+    }
+  }
+  if (addrDownloadSignal.req) {
+    try {
+      addrDownloadSignal.req.destroy()
+    } catch (e) {
+      /* 已结束 */
+    }
+  }
+  return true
+}
+
+/** 删除已下载的地址模型（含旁挂版本文件与旧命名的残留产物），并卸载内存中的模块。 */
+function addrModelRemove(dir) {
+  assertModelDir(dir)
+  const cfg = readAddrModelConfig()
+  unloadAddrModule()
+  let removed = false
+  for (const p of [path.join(dir, cfg.fileName), addrModelMetaPath(dir, cfg)]) {
+    try {
+      fs.unlinkSync(p)
+      removed = true
+    } catch (e) {
+      // 文件本体被 dlopen 占用（EPERM）时把「让位」改名视为删除成功——
+      // 路径上已经没有模型了，残留的 stale 文件交给 prune 在下次启动清掉；
+      // 文件不存在（ENOENT）时不算删除
+      if (e && (e.code === 'EPERM' || e.code === 'EBUSY')) {
+        if (evictAddrFile(p)) removed = true
+      }
+      /* 不存在等其他情况忽略 */
+    }
+  }
+  // 旧命名/旧平台的残留文件一并清掉（返回是否还有东西被删）
+  if (pruneStaleAddrModelFiles(dir, cfg) > 0) removed = true
+  return removed
+}
+
+/**
+ * 用地址模型从一段文本里提取地址信息，返回 [{ start, end, text }]（UTF-16 码元下标，可直接 slice）。
+ * 模型未就绪或加载失败返回 { ok:false, error }，调用方按「无模型」降级为仅规则层识别。
+ * 偏移与原文严格对齐：模型输出越界/倒置的条目直接丢弃，不做任何猜测性修正。
+ */
+function addrModelExtract(dir, text) {
+  if (typeof text !== 'string' || !text.trim()) return { ok: true, hits: [] }
+  const status = addrModelStatus(dir)
+  if (!status.ready) return { ok: false, error: status.loadError || '模型未就绪' }
+  const mod = loadAddrModule(status.path)
+  if (!mod) return { ok: false, error: addrModuleError || '模型加载失败' }
+  try {
+    const raw = mod.extract(text)
+    const hits = []
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue
+        const start = Number(item.start)
+        const end = Number(item.end)
+        if (!Number.isInteger(start) || !Number.isInteger(end)) continue
+        if (start < 0 || end <= start) continue
+        // 原样带上模型给的 text（可能为空）：渲染层用它兜底校正偏移约定差异
+        hits.push({ start, end, text: typeof item.text === 'string' ? item.text : '' })
+      }
+    }
+    return { ok: true, hits }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e)
+    console.error('[snap-memo] 地址模型识别失败', message)
+    return { ok: false, error: message }
+  }
+}
+
 // ---- 宿主数据提取（跨插件导入：只读打开 ZTools 本地 LMDB）----
 // 用途：把其他插件（如备忘快贴 memo-quick-paste）存储在宿主数据库里的文档与附件
 // 只读提取出来，交给渲染层转换后走常规导入管线。约束：
@@ -1037,6 +1876,12 @@ if (typeof window !== 'undefined') {
     removeStoredImage,
     listStoredImages,
     ensureFontFiles,
+    addrModelStatus,
+    addrModelDownload,
+    addrModelCancel,
+    addrModelRemove,
+    addrModelExtract,
+    ghProxyHosts: () => GH_PROXY_HOSTS.slice(),
     readHostPluginData
   }
   // 诊断辅助（排查宿主数据提取用）：DevTools 控制台可直接调用。
@@ -1068,5 +1913,10 @@ module.exports = {
   removeStoredImage,
   listStoredImages,
   ensureFontFiles,
+  addrModelStatus,
+  addrModelDownload,
+  addrModelCancel,
+  addrModelRemove,
+  addrModelExtract,
   readHostPluginData
 }

@@ -7,7 +7,8 @@
  * 避免 Vue 重渲染打断光标。
  *
  * 编辑手段：
- * - 加粗 / 斜体 / 下划线 / 删除线走 execCommand（进浏览器原生撤销栈）；行内代码 / 敏感标记 / 文字色 /
+ * - 加粗 / 斜体 / 下划线 / 删除线走 execCommand：有选区时作用于选中的文字，折叠光标时切换「接下来输入的文字」
+ *   的格式（再点一次退出，见「待输入格式」一节）；行内代码 / 敏感标记 / 文字色 /
  *   底色 / 链接作用在选区上（见 core/richDom.ts）；
  * - 段落样式（正文 / 标题 / 引用 / 列表）作用于光标所在的块；回车交给浏览器，表格单元格内回车只换行不拆表；
  * - 代码块是不可编辑的部件：工具栏切语言 / 编辑 / 复制 / 删除，只有正文进入编辑；
@@ -18,8 +19,8 @@
  *   单击 / 输入（含输入法组合）/ 粘贴 / 拖入进入锁定；Esc、点到编辑器组件之外、焦点被切走即退出。
  *
  * 工具栏弹层的状态存在 store.editorPop：全局键盘路由据此让 Esc 只关弹层、回车不误保存。
- * 撤销的边界：浏览器只记录它自己的编辑命令（输入、execCommand、纯文本粘贴）；
- * 段落样式切换、插入部件这类脚本改写 DOM 的操作不在原生撤销栈里。
+ * 撤销 / 重做由组件维护统一的 DOM 快照历史：原生输入按短间隔合并，工具栏与表格等脚本编辑各记为独立步骤；
+ * 不再依赖浏览器原生撤销栈，避免脚本改 DOM 后撤销顺序错乱。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { platform } from '../platform'
@@ -225,6 +226,74 @@ let lastHtml = ''
 let composing = false
 let syncTimer: ReturnType<typeof setTimeout> | null = null
 
+interface EditorHistoryEntry {
+  html: string
+  selection: { start: number; end: number; startNext: boolean; endNext: boolean } | null
+}
+
+const HISTORY_LIMIT = 100
+const HISTORY_DEBOUNCE_MS = 500
+let history: EditorHistoryEntry[] = []
+let historyIndex = -1
+let historyTimer: ReturnType<typeof setTimeout> | null = null
+let restoringHistory = false
+
+/** 记录编辑区 HTML 与字符偏移选区，快照仅保留可撤销的内容状态。 */
+function captureHistoryEntry(): EditorHistoryEntry | null {
+  const root = rootRef.value
+  if (!root) return null
+  const range = currentRange(root)
+  return {
+    html: root.innerHTML,
+    selection: range ? textBookmark(range, root) : null
+  }
+}
+
+/** 将当前编辑状态写入统一历史；连续原生输入可合并，显式工具操作始终成为独立步骤。 */
+function recordHistoryEntry(coalesce: boolean): void {
+  if (restoringHistory) return
+  const entry = captureHistoryEntry()
+  if (!entry) return
+  const current = history[historyIndex]
+  if (current?.html === entry.html) return
+  if (coalesce && historyTimer !== null && historyIndex === history.length - 1) {
+    history[historyIndex] = entry
+  } else {
+    history = history.slice(0, historyIndex + 1)
+    history.push(entry)
+    if (history.length > HISTORY_LIMIT) history.shift()
+    historyIndex = history.length - 1
+  }
+  if (historyTimer !== null) clearTimeout(historyTimer)
+  historyTimer = coalesce
+    ? window.setTimeout(() => {
+        historyTimer = null
+      }, HISTORY_DEBOUNCE_MS)
+    : null
+}
+
+/** 按历史索引还原内容与选区，再同步模型，确保撤销后可立即继续编辑。 */
+function restoreHistory(index: number): void {
+  const root = rootRef.value
+  const entry = history[index]
+  if (!root || !entry) return
+  if (historyTimer !== null) {
+    clearTimeout(historyTimer)
+    historyTimer = null
+  }
+  restoringHistory = true
+  try {
+    root.innerHTML = entry.html
+    ensureTrailingSlot(root)
+    if (entry.selection) restoreTextBookmark(entry.selection, root)
+    settleRoot(root)
+    sync()
+    refresh()
+  } finally {
+    restoringHistory = false
+  }
+}
+
 /** 按模型重建全部内容（挂载与外部变更时）：有富文本正文按 HTML 载入，否则按纯文本逐行成段。 */
 function renderFromModel(): void {
   const el = rootRef.value
@@ -236,6 +305,13 @@ function renderFromModel(): void {
   lastHtml = props.html
   // 占位文案按实际载入的内容判断（外部只改了 html、纯文本投影还没跟上时，modelValue 可能仍是空串）
   empty.value = richToPlain(nodes) === ''
+  if (historyTimer !== null) {
+    clearTimeout(historyTimer)
+    historyTimer = null
+  }
+  history = []
+  historyIndex = -1
+  recordHistoryEntry(false)
 }
 
 /**
@@ -293,31 +369,35 @@ function scheduleSync(): void {
     syncTimer = null
     const el = rootRef.value
     if (!el) return
-    settleRoot(el)
+    // 整理会重设选区：折叠光标上的待输入格式（点了加粗还没开始输入）要跟着保住
+    keepTypingStyle(() => settleRoot(el))
     sync()
     ensureTrailingSlot(el)
+    recordHistoryEntry(true)
   }, 80)
 }
 
 /**
  * 立即收尾并上抛（失焦、卸载、脚本改写 DOM 之后）。
- * blurring：焦点正在离开编辑区——整理结构时不把选区接回去（否则会把焦点抢回来，见 settleRoot）。
+ * blurring：焦点正在离开编辑区——整理结构时不把选区接回去（否则会把焦点抢回来，见 settleRoot）；recordHistory 控制是否合并到输入历史。
  */
-function flushSync(blurring = false): void {
+function flushSync(blurring = false, recordHistory = true): void {
   if (syncTimer !== null) {
     clearTimeout(syncTimer)
     syncTimer = null
   }
   const el = rootRef.value
   if (!el) return
-  settleRoot(el, blurring ? { restoreSelection: false } : {})
+  keepTypingStyle(() => settleRoot(el, blurring ? { restoreSelection: false } : {}))
   sync()
   ensureTrailingSlot(el)
+  if (recordHistory) recordHistoryEntry(true)
 }
 
-/** 脚本改写 DOM 之后的统一收尾：上抛并刷新工具栏状态。 */
+/** 脚本改写 DOM 后收尾并记录独立历史步骤，避免与相邻原生输入混为一条。 */
 function afterEdit(): void {
-  flushSync()
+  flushSync(false, false)
+  recordHistoryEntry(false)
   refresh()
 }
 
@@ -359,14 +439,22 @@ function unlock(): void {
 
 /**
  * 锁定态下的 Tab：缩进 / 减少缩进。
- * 有选区时按块处理——选区涉及的每个块首（列表项 / 单元格 / 段落）各自增删一层缩进；
- * 折叠光标时只动光标所在块：增缩进插在块首，减缩进删光标前最近的行首空白（光标在行内时按行首算，
- * 删到与原位置对齐后光标跟着前移，不会跳到行尾）。
+ * 有选区时在块的直接子节点开头插入缩进（不放进行内格式元素内），新增空格不纳入选区且原选中文字保持不变；没有选区时，增加缩进直接插入光标处并将光标留在新空格之后。
+ * 减少缩进时，有选区按涉及块首处理，无选区则移除光标前最近的行首空白。
  */
 function indentSelection(outdent: boolean): void {
   const root = rootRef.value
   const range = focusRange()
   if (!root || !range) return
+  if (range.collapsed && !outdent) {
+    const indent = document.createTextNode(INDENT)
+    range.insertNode(indent)
+    range.setStartAfter(indent)
+    range.collapse(true)
+    selectRange(range)
+    afterEdit()
+    return
+  }
   const blocks = range.collapsed ? [blockAt(range.startContainer, root)].filter(Boolean) : selectedBlocks(root, range)
   if (blocks.length === 0) return
   if (outdent) {
@@ -374,13 +462,30 @@ function indentSelection(outdent: boolean): void {
     afterEdit()
     return
   }
-  withBookmark(() => {
-    for (const block of blocks as HTMLElement[]) {
-      const first = firstText(block)
-      if (first) first.node.nodeValue = `${INDENT}${first.node.nodeValue ?? ''}`
-    }
-  })
-  // 书签按字符偏移找回：块首插入了空格，光标落点跟着后移才算「原地不动」
+  const mark = textBookmark(range, root)
+  const start = mark.start
+  const end = mark.end
+  let addedBeforeStart = 0
+  let addedBeforeEnd = 0
+  const targets = (blocks as HTMLElement[]).map((block) => {
+    const first = firstText(block)
+    if (!first) return null
+    const blockStartRange = document.createRange()
+    blockStartRange.setStart(first.node, first.offset)
+    blockStartRange.collapse(true)
+    return { block, blockStart: textBookmark(blockStartRange, root).start }
+  }).filter((target): target is { block: HTMLElement; blockStart: number } => target !== null)
+  for (const target of targets) {
+    const indent = document.createTextNode(INDENT)
+    target.block.insertBefore(indent, target.block.firstChild)
+    if (target.blockStart <= start) addedBeforeStart += INDENT.length
+    if (target.blockStart < end) addedBeforeEnd += INDENT.length
+  }
+  const restored = rangeFromBookmark(
+    { ...mark, start: start + addedBeforeStart, end: end + addedBeforeEnd },
+    root
+  )
+  if (restored) selectRange(restored)
   afterEdit()
 }
 
@@ -679,27 +784,106 @@ function onBarMousedown(e: MouseEvent): void {
   e.preventDefault()
 }
 
+// ---- 待输入格式 ----
+
+/** 四个基础行内格式的命令名：折叠光标上切换后，浏览器把它们记在选区上，作为「接下来输入的文字」的格式。 */
+const MARK_CMDS: readonly string[] = MARKS.map((mark) => mark.cmd)
+
+/** 当前待输入的行内格式状态（按 MARK_CMDS 顺序）；宿主不支持时一律当作关闭。 */
+function typingMarks(): boolean[] {
+  return MARK_CMDS.map((cmd) => {
+    try {
+      return document.queryCommandState(cmd)
+    } catch {
+      return false
+    }
+  })
+}
+
+/**
+ * 保住「待输入格式」：折叠光标上按加粗 / 斜体 / 下划线 / 删除线后，浏览器把开关状态存在选区上，
+ * 而重设选区（settleRoot 末尾的 selectRange、removeAllRanges + addRange）会把它清空——
+ * 于是「点了加粗，输入的文字却不加粗」，或者在加粗文字末尾点加粗想退出、整理完又变回加粗。
+ * 这里在整理前后各取一次状态，被改掉的命令各翻一次补回来（这些命令对折叠光标只改待输入格式，不动 DOM）。
+ */
+function keepTypingStyle(run: () => void): void {
+  const root = rootRef.value
+  // 只有「焦点在正文上、光标折叠」时才有待输入格式可言；焦点已离开（失焦收尾）时补命令没有意义
+  if (!root || document.activeElement !== root || !currentRange(root)?.collapsed) {
+    run()
+    return
+  }
+  const before = typingMarks()
+  run()
+  if (!currentRange(root)?.collapsed) return
+  const after = typingMarks()
+  MARK_CMDS.forEach((cmd, index) => {
+    if (before[index] === after[index]) return
+    try {
+      document.execCommand(cmd, false)
+    } catch {
+      /* 宿主禁用 execCommand 时静默 */
+    }
+  })
+}
+
 // ---- 行内格式 ----
 
+/**
+ * 使用浏览器原生命令执行基础行内格式，并将结果写入组件统一历史。
+ * 加粗选区已完全位于 strong/b 中时直接拆掉对应包裹层，避免原生命令在嵌套或跨块选区下无法可靠取消。
+ * 折叠光标（没选中文字）时命令只改「接下来输入的文字」的格式，DOM 不变：走完命令就收工，
+ * 不整理结构、不重设选区（重设选区会把待输入格式清掉，见 keepTypingStyle），
+ * 因此可连续点击进入 / 退出加粗输入状态，按钮的激活态由 refresh 里的 queryCommandState 反映。
+ */
 function execMark(cmd: string): void {
-  if (!focusRange()) return
+  const root = rootRef.value
+  const range = focusRange()
+  if (!root || !range) return
+  if (range.collapsed) {
+    try {
+      document.execCommand(cmd, false)
+    } catch {
+      /* 宿主禁用 execCommand 时静默 */
+    }
+    refresh()
+    return
+  }
+  if (cmd === 'bold') {
+    const textNodes: Text[] = []
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node as Text
+      if ((text.nodeValue ?? '').replace(/\u200B/g, '') && range.intersectsNode(text)) textNodes.push(text)
+    }
+    const fullyBold = textNodes.length > 0 && textNodes.every((node) => {
+      const wrapper = node.parentElement?.closest('strong, b')
+      return Boolean(wrapper && root.contains(wrapper))
+    })
+    if (fullyBold) {
+      withBookmark(() => unwrapRangePerBlock(range, root, (el) => el.matches('strong, b')))
+      afterEdit()
+      return
+    }
+  }
   try {
     document.execCommand(cmd, false)
   } catch {
     /* 宿主禁用 execCommand 时静默 */
   }
-  scheduleSync()
-  refresh()
+  afterEdit()
 }
 
+/** 在统一快照历史中前进一步或后退一步；不调用浏览器撤销栈，以保持编辑顺序一致。 */
 function execHistory(cmd: 'undo' | 'redo'): void {
   if (!focusRange()) return
-  try {
-    document.execCommand(cmd, false)
-  } catch {
-    /* 同上 */
-  }
-  afterEdit()
+  // 撤销前先把待同步的原生输入落成历史项，避免最新键入被撤销步骤跳过。
+  if (cmd === 'undo') flushSync(false, true)
+  else flushSync(false, false)
+  const next = cmd === 'undo' ? historyIndex - 1 : historyIndex + 1
+  if (next < 0 || next >= history.length) return
+  historyIndex = next
+  restoreHistory(historyIndex)
 }
 
 /** 切换行内代码：折叠光标插入空代码壳后显式将光标放回 code 内，选中文本时保留包裹后的选区。 */
@@ -1345,11 +1529,65 @@ function onDrop(e: DragEvent): void {
 
 // ---- 键盘 ----
 
+/** 将光标移出行内原子区块；空侧使用区块外零宽落点，避免浏览器把父级端点规范回壳内。 */
+function moveCaretOutsideInlineShell(shell: HTMLElement, dir: -1 | 1): void {
+  const parent = shell.parentElement
+  if (!parent) return
+  const walker = document.createTreeWalker(parent, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  let adjacent: Node | null = null
+  let passed = false
+  while (node) {
+    if (shell.contains(node)) passed = true
+    else if (node.nodeValue?.length) {
+      if (dir < 0 && !passed) adjacent = node
+      if (dir > 0 && passed) {
+        adjacent = node
+        break
+      }
+    }
+    node = walker.nextNode()
+  }
+  if (adjacent) {
+    caretTo(adjacent, dir > 0 ? 0 : adjacent.nodeValue?.length ?? 0)
+    return
+  }
+  let drop = dir > 0 ? shell.nextSibling : shell.previousSibling
+  if (!drop || drop.nodeType !== Node.TEXT_NODE || (drop as Text).nodeValue !== ZWSP) {
+    drop = document.createTextNode(ZWSP)
+    if (dir > 0) shell.after(drop)
+    else shell.before(drop)
+  }
+  caretTo(drop, dir > 0 ? (drop as Text).length : 0)
+}
+
+/** 正文键盘路由：组合输入期间保留原生行为；在行内原子区块边界显式提供可离开的光标位置。 */
 function onKeydown(e: KeyboardEvent): void {
   // IME 组合输入期间的按键是输入法自己的，不拦截
   if (e.isComposing || e.keyCode === 229) return
   const root = rootRef.value
   if (!root) return
+  const range = currentRange(root)
+  const anchor = range?.startContainer
+  const anchorEl = anchor?.nodeType === Node.TEXT_NODE ? anchor.parentElement : (anchor as Element | null)
+  const inlineShell = anchorEl?.closest<HTMLElement>('span.sm-secret, code')
+  if (range?.collapsed && inlineShell && root.contains(inlineShell)) {
+    const atEdge = e.key === 'ArrowRight'
+      ? anchor?.nodeType === Node.TEXT_NODE && range.startOffset === (anchor as Text).length
+      : e.key === 'ArrowLeft' && range.startOffset === 0
+    if (atEdge && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault()
+      moveCaretOutsideInlineShell(inlineShell, e.key === 'ArrowRight' ? 1 : -1)
+      return
+    }
+  }
+  const mod = e.metaKey || e.ctrlKey
+  const key = e.key.toLowerCase()
+  if (mod && !e.altKey && (key === 'z' || (key === 'y' && !e.shiftKey))) {
+    e.preventDefault()
+    execHistory(key === 'y' || e.shiftKey ? 'redo' : 'undo')
+    return
+  }
   const target = e.target as Node
   // 代码块部件内：只有正在编辑的正文接管 Tab（缩进）；其余按键（部件按钮的方向键 / 回车、
   // 代码正文的换行与删除）交给浏览器
@@ -1362,8 +1600,6 @@ function onKeydown(e: KeyboardEvent): void {
   }
   // 正文的按键事件目标恒为根节点（焦点在编辑区上）：光标在哪个单元格里要看选区
   const cell = cellAt(currentRange(root)?.startContainer ?? null, root)
-  const mod = e.metaKey || e.ctrlKey
-  const key = e.key.toLowerCase()
 
   if (mod && !e.altKey) {
     const mark = MARKS.find((m) => m.letter.toLowerCase() === key && Boolean(m.shift) === e.shiftKey)
@@ -1385,16 +1621,6 @@ function onKeydown(e: KeyboardEvent): void {
     if (key === 'k' && !e.shiftKey) {
       e.preventDefault()
       openLink()
-      return
-    }
-    if (key === 'z') {
-      e.preventDefault()
-      execHistory(e.shiftKey ? 'redo' : 'undo')
-      return
-    }
-    if (key === 'y' && !e.shiftKey) {
-      e.preventDefault()
-      execHistory('redo')
       return
     }
     // 代码块正文里的 Tab 缩进两个空格；正文里的 ⌘/Ctrl+Tab 同样缩进（代码片段缩进入口）
@@ -1659,7 +1885,17 @@ function onRootClick(e: MouseEvent): void {
   const resolvedNode = resolved?.startContainer ?? null
   const resolvedEl =
     resolvedNode?.nodeType === Node.TEXT_NODE ? resolvedNode.parentElement : (resolvedNode as Element | null)
-  const shell = resolvedEl?.closest<HTMLElement>('span.sm-secret, code') ?? null
+  let shell = resolvedEl?.closest<HTMLElement>('span.sm-secret, code') ?? null
+  // 只有点击解析不到文字节点时才用几何补查；命中普通文字说明浏览器已给出准确落点，不能被旁边区块覆盖。
+  if (!shell && resolvedNode?.nodeType !== Node.TEXT_NODE) {
+    const block = blockAt(target, root)
+    const hits = block ? [...block.querySelectorAll<HTMLElement>('span.sm-secret, code')] : []
+    shell = hits.find((candidate) => {
+      const rect = candidate.getBoundingClientRect()
+      return e.clientY >= rect.top - 2 && e.clientY <= rect.bottom + 2 &&
+        (e.clientX < rect.left || e.clientX > rect.right)
+    }) ?? null
+  }
   if (shell && root.contains(shell)) {
     const box = shell.getBoundingClientRect()
     const onLine = e.clientY >= box.top - 2 && e.clientY <= box.bottom + 2
@@ -1812,8 +2048,12 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  // 卸载时只收尾上抛，不碰选区与焦点
+  // 卸载时只收尾上抛，不碰选区与焦点，并清除合并输入用的定时器。
   flushSync(true)
+  if (historyTimer !== null) {
+    clearTimeout(historyTimer)
+    historyTimer = null
+  }
   document.removeEventListener('selectionchange', refresh)
   document.removeEventListener('pointerdown', onDocPointerDown, true)
   document.removeEventListener('pointerdown', onContextOutsidePointer, true)

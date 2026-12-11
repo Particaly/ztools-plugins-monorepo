@@ -176,10 +176,10 @@ export function createBrowserPlatform(): PlatformApi {
     },
     // 浏览器开发态没有宿主 OCR 提供商，设置页开关禁用
     ocr: null,
-    // 浏览器开发态无宿主 AI 能力，LLM 辅助识别开关禁用（规则层识别不受影响）
-    ai: null,
     // 浏览器开发态无 pluginData/preload，应用字体走系统回退栈（见 core/fonts.ts）
     fonts: null,
+    // 浏览器开发态无 preload 原生模块能力，地址识别模型下载/调用不可用（设置页提示）
+    addressModel: null,
     // 浏览器开发态无宿主本地数据，跨插件导入不可用（入口按钮点击时提示）
     hostData: null,
     db: {

@@ -41,6 +41,12 @@ const items = computed(() => props.store.computed.visibleMemos.value)
 
 const virtual = computed(() => items.value.length > VIRTUAL_THRESHOLD)
 
+/** listbox 的 aria-activedescendant：指向当前选中（活动）行的 id；无选中时不标注。 */
+const activeRowId = computed(() => {
+  const id = props.store.state.selectionId
+  return id && items.value.some((m) => m.id === id) ? `memo-row-${id}` : undefined
+})
+
 /** 快贴修饰键按住态：可复制内容前显示序号键帽（编号由 DOM 顺序生成，见 core/quickKeyBadges）。 */
 const quickKeysVisible = computed(() => props.store.state.quickKeysVisible)
 
@@ -398,6 +404,8 @@ async function seedExamples(): Promise<void> {
         <button class="sm-btn" @click="createFromQuery">
           {{ t('noResultNew', { query: searchQuery.slice(0, 30) }) }}
         </button>
+        <!-- 搜索语法可发现性：无结果往往是语法没用上，给一行可照抄的示例 -->
+        <p class="empty-syntax">{{ t('searchSyntaxHint') }}</p>
       </template>
     </div>
     <div
@@ -408,10 +416,12 @@ async function seedExamples(): Promise<void> {
       :style="virtual ? { height: `${totalHeight}px` } : {}"
       role="listbox"
       :aria-label="t('a11y.memoList')"
+      :aria-activedescendant="activeRowId"
     >
       <div
         v-for="(memo, i) in windowed"
         :key="memo.id"
+        :id="`memo-row-${memo.id}`"
         :data-memo-id="memo.id"
         :data-tour="range.start + i === 0 ? 'item' : undefined"
         class="row"
@@ -478,6 +488,18 @@ async function seedExamples(): Promise<void> {
 
 .empty-hint {
   font-size: var(--sm-font-s);
+}
+
+/* 搜索语法示例：等宽字体 + 键帽质感的弱化一行，照抄即可 */
+.empty-syntax {
+  font-family: var(--sm-font-mono);
+  font-size: var(--sm-font-xs);
+  color: var(--sm-text-3);
+  padding: 5px 10px;
+  border: 1px dashed var(--sm-border);
+  border-radius: var(--sm-radius-s);
+  background: var(--sm-surface-2);
+  white-space: nowrap;
 }
 
 .empty-actions {

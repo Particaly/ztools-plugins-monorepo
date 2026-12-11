@@ -276,7 +276,7 @@ watch(
 </script>
 
 <template>
-  <section v-if="editor" class="editor" aria-label="editor">
+  <section v-if="editor" class="editor" :aria-label="t('editor.ariaPanel')">
     <header ref="headRef" class="editor-head" @keydown="onHeadKeydown">
       <span class="mode-badge">{{ editor.mode === 'new' ? t('editor.badgeNew') : t('editor.badgeEdit') }}</span>
 
@@ -338,9 +338,10 @@ watch(
       <button class="sm-icon-btn" :title="t('editor.insertImage')" :aria-label="t('editor.insertImage')" @click="pickImage">
         <Icon name="image" />
       </button>
-      <button class="sm-icon-btn" :title="t('editor.cancel')" :aria-label="t('editor.cancel')" @click="store.actions.closeEditor()">
-        <Icon name="close" />
-      </button>
+      <!--
+        顶栏只留「插入图片」：关闭动作收敛到底行的取消/保存（同一动作单一 Tab 停靠点，
+        原来「取消」在顶栏与底行各有一个 Tab 停靠，键盘遍历要在同一动作上停两次）。Esc 同样可关。
+      -->
     </header>
 
     <div class="editor-body">

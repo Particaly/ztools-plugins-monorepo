@@ -7,7 +7,10 @@ import type { SmartCopyType } from './smartCopy/types'
 
 export type { SmartCopyType } from './smartCopy/types'
 
-/** 智能复制各识别类型默认全开（键集合与 core/smartCopy/types.ts 的 SMART_COPY_TYPES 一致）。 */
+/**
+ * 智能复制各识别类型默认开关（键集合与 core/smartCopy/types.ts 的 SMART_COPY_TYPES 一致）。
+ * address 默认关闭：它依赖需额外下载的本地模型，由用户在设置页主动开启后先下载再生效。
+ */
 export const DEFAULT_SMART_COPY_TYPES: Record<SmartCopyType, boolean> = {
   url: true,
   email: true,
@@ -19,6 +22,7 @@ export const DEFAULT_SMART_COPY_TYPES: Record<SmartCopyType, boolean> = {
   token: true,
   otp: true,
   tracking: true,
+  address: false,
   keyValue: true,
   mixed: true
 }
@@ -135,8 +139,50 @@ export interface SmartCopySettings {
   enabled: boolean
   /** 各识别类型开关（缺省类型视为开启，由 sanitize 补全）。 */
   types: Record<SmartCopyType, boolean>
-  /** 第二层 LLM 辅助识别（默认关闭；需宿主提供 AI 能力）。 */
-  llmEnabled: boolean
+}
+
+/**
+ * 地址识别模型的渲染层状态镜像（真值在文件系统，这里只供 UI 展示与门控）：
+ * phase 描述当前环节，ready 是「可立即用于识别」的快捷判定。
+ */
+export interface AddressModelState {
+  /**
+   * 当前环节：checking 查安装状态 / downloading 传输中 / verifying 传输完成后校验并加载 /
+   * ready 可用 / error 失败 / idle 未安装。
+   * 「传输 100%」只等于字节收齐，装没装好由 verifying → ready 这一段决定。
+   */
+  phase: 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'error'
+  /** 当前平台-架构在 plugin.json 里有对应产物；false 时能力整体停用（开关置灰）。 */
+  supported: boolean
+  /** 当前平台-架构键（如 win32-x64），用于「本平台暂无产物」的提示。 */
+  target: string
+  /** 模型已就绪（文件在、体积达标、版本匹配，且二进制能加载）。 */
+  ready: boolean
+  /** 下载进度 0~100（downloading 为真实传输进度，verifying 恒为 100）。 */
+  percent: number
+  /** 配置里的目标版本（plugin.json nativeAddr.version）。 */
+  version: string
+  /** 模型文件字节数。 */
+  bytes: number
+  /** 旁挂元数据记录的已装版本；从未下载过为 null。 */
+  installedVersion: string | null
+  /** 文件在但加载失败的原因（典型为平台不匹配）。 */
+  loadError: string
+  /** 查询/下载失败的原因。 */
+  error: string
+}
+
+export const DEFAULT_ADDRESS_MODEL_STATE: AddressModelState = {
+  phase: 'idle',
+  supported: true,
+  target: '',
+  ready: false,
+  percent: 0,
+  version: '',
+  bytes: 0,
+  installedVersion: null,
+  loadError: '',
+  error: ''
 }
 
 export interface Settings {
@@ -165,7 +211,7 @@ export interface Settings {
    * 关闭后敏感片段只作隐藏展示，不提供单独复制入口（整条复制/粘贴仍含明文）。
    */
   sensitiveCopyable: boolean
-  /** 智能快捷复制（自动识别 + 类型开关 + LLM 辅助）。 */
+  /** 智能快捷复制（自动识别 + 类型开关）。 */
   smartCopy: SmartCopySettings
 }
 
@@ -182,7 +228,7 @@ export const DEFAULT_SETTINGS: Settings = {
   recordUsage: true,
   imageOcrEnabled: false,
   sensitiveCopyable: true,
-  smartCopy: { enabled: true, types: DEFAULT_SMART_COPY_TYPES, llmEnabled: false }
+  smartCopy: { enabled: true, types: DEFAULT_SMART_COPY_TYPES }
 }
 
 /** db 文档 ID 约定：每条备忘一个文档，分组/设置/快照各自独立文档；

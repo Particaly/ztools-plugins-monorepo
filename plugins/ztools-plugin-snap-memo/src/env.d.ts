@@ -87,4 +87,28 @@ interface SnapMemoPreload {
     attachments: Array<{ id: string; mime: string; bytes: Uint8Array }>
     truncated: boolean
   }
+  /**
+   * 地址识别模型状态（addr_extractor-<platform>-<arch>.node 落盘在 dir 下）：文件存在 +
+   * 体积达标 + 旁挂版本与 plugin.json 的 nativeAddr.version 一致 + 产物平台与当前平台匹配
+   * 才算 ready；当前平台-架构在 nativeAddr.targets 里没有条目时 supported=false。
+   */
+  addrModelStatus(dir: string): import('./platform/types').AddressModelStatus
+  /**
+   * 下载并安装地址识别模型（按 `${platform}-${arch}` 取 nativeAddr.targets 里的产物）：
+   * github.com 走镜像竞速加速，流式写临时文件后校验（体积 + 平台魔数）、原子改名。
+   * 不比对 sha256：产物在同名资产上滚动更新，钉死哈希会让更新后老客户端全部下载失败。
+   * onProgress 逐块回调；重复调用会取消上一次下载。
+   */
+  addrModelDownload(
+    dir: string,
+    onProgress?: (p: import('./platform/types').AddressModelProgress) => void
+  ): Promise<import('./platform/types').AddressModelDownloadResult>
+  /** 取消进行中的模型下载；没有在途下载返回 false。 */
+  addrModelCancel(): boolean
+  /** 卸载并删除已下载的模型（含旁挂版本文件）。 */
+  addrModelRemove(dir: string): boolean
+  /** 用模型提取地址（start/end 为原文 UTF-16 下标）；未就绪/加载失败返回 ok=false。 */
+  addrModelExtract(dir: string, text: string): import('./platform/types').AddressExtractResult
+  /** 可用的 GitHub 下载加速前缀列表。 */
+  ghProxyHosts(): string[]
 }

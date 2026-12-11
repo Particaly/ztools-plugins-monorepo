@@ -134,16 +134,16 @@ describe('sanitizeSettings', () => {
 
   it('smartCopy 缺失回退默认（旧版设置自动获得），坏形整体回退', () => {
     const s = sanitizeSettings({ enterAction: 'paste' })
-    expect(s.smartCopy).toEqual({ enabled: true, llmEnabled: false, types: { ...DEFAULT_SETTINGS.smartCopy.types } })
+    expect(s.smartCopy).toEqual({ enabled: true, types: { ...DEFAULT_SETTINGS.smartCopy.types } })
     expect(sanitizeSettings({ smartCopy: 'junk' }).smartCopy.enabled).toBe(true)
   })
 
-  it('smartCopy 合法值保留，类型开关白名单收敛、缺省键补 true', () => {
+  it('smartCopy 合法值保留，类型开关白名单收敛、缺省键补 true；废弃 llmEnabled 字段被丢弃', () => {
     const s = sanitizeSettings({
       smartCopy: { enabled: false, llmEnabled: true, types: { url: false, token: true, magic: true } }
     })
     expect(s.smartCopy.enabled).toBe(false)
-    expect(s.smartCopy.llmEnabled).toBe(true)
+    expect((s.smartCopy as unknown as Record<string, unknown>).llmEnabled).toBeUndefined()
     expect(s.smartCopy.types.url).toBe(false)
     expect(s.smartCopy.types.phone).toBe(true)
     expect((s.smartCopy.types as Record<string, unknown>).magic).toBeUndefined()

@@ -178,6 +178,13 @@ async function main() {
     await sleep(200)
   }
 
+  /** 确认真实选区已落在指定区块外；失败时报告完整落点便于定位 Chromium 行为回归。 */
+  const assertOutsideShell = async (label, selector) => {
+    const detail = await evalJs(`window.__T.selDetail()`)
+    const inside = selector === 'secret' ? detail.inSecret : detail.inCode
+    if (inside) throw new Error(`${label}: 光标仍在区块内部：${JSON.stringify(detail)}`)
+  }
+
   await evalJs(`
     window.__T = {
       html: () => document.querySelector('.rich-editor').innerHTML,
@@ -964,6 +971,82 @@ async function main() {
     })()
   `)
   console.log('U type-after-click html:', JSON.stringify(await evalJs(`window.__T.html()`)))
+
+  // 回归：行首区块右侧点击必须落在壳外，不能因区块前没有文字而进到壳内。
+  await evalJs(`(() => {
+    const ed = document.querySelector('.rich-editor')
+    ed.innerHTML = '<p><span class="sm-secret">secret</span>tail</p>'
+    const shell = ed.querySelector('.sm-secret')
+    const r = shell.getBoundingClientRect()
+    window.__geom = { x: r.right + 4, y: r.top + r.height / 2 }
+  })()`)
+  const lineStartSecret = await evalJs('window.__geom')
+  await clickAt(lineStartSecret.x, lineStartSecret.y)
+  await assertOutsideShell('行首敏感标记右侧点击', 'secret')
+
+  // 回归：右侧没有正文时，方向键仍能从敏感标记/行内代码移到壳外零宽落点。
+  for (const item of [
+    { selector: 'span.sm-secret', html: '<p><span class="sm-secret">secret</span></p>', kind: 'secret' },
+    { selector: 'code', html: '<p><code>inline</code></p>', kind: 'code' }
+  ]) {
+    await evalJs(`(() => {
+      const ed = document.querySelector('.rich-editor')
+      ed.innerHTML = ${JSON.stringify(item.html)}
+      const shell = ed.querySelector(${JSON.stringify(item.selector)})
+      const text = shell.firstChild
+      const r = document.createRange()
+      r.setStart(text, text.textContent.length)
+      r.collapse(true)
+      const selection = getSelection()
+      selection.removeAllRanges()
+      selection.addRange(r)
+      ed.focus()
+    })()`)
+    await pressKey('ArrowRight')
+    await assertOutsideShell(`右侧空白 ${item.kind} ArrowRight`, item.kind)
+  }
+
+  // 真实代码块同样是原子部件：其后的空白处由 ArrowRight 到达。
+  await evalJs(`(() => {
+    const ed = document.querySelector('.rich-editor')
+    ed.innerHTML = '<p><span class="sm-secret">before</span></p><div class="code-block" contenteditable="false"><pre class="code-block__pre"><code>code</code></pre></div>'
+    const shell = ed.querySelector('.sm-secret')
+    const text = shell.firstChild
+    const r = document.createRange(); r.setStart(text, text.textContent.length); r.collapse(true)
+    const selection = getSelection(); selection.removeAllRanges(); selection.addRange(r)
+    ed.focus()
+  })()`)
+  await pressKey('ArrowRight')
+  if (await evalJs(`!!document.querySelector('.rich-editor .code-block') && !document.querySelector('.rich-editor .code-block').contains(getSelection().anchorNode)`) !== true) {
+    throw new Error('代码块后的方向键未能离开原子区块')
+  }
+
+  // 回归：普通文字与行内区块混排时，点击文字必须服从浏览器命中，不得跳到首个区块外侧。
+  await evalJs(`(() => {
+    const ed = document.querySelector('.rich-editor')
+    ed.innerHTML = '<p>left <span class="sm-secret">secret</span> middle <code>code</code> right</p>'
+    const text = [...ed.querySelector('p').childNodes].filter(n => n.nodeType === Node.TEXT_NODE)
+    const left = text[0].getBoundingClientRect()
+    const middle = text[1].getBoundingClientRect()
+    const right = text[2].getBoundingClientRect()
+    window.__mixed = {
+      left: { x: left.left + left.width / 2, y: left.top + left.height / 2 },
+      middle: { x: middle.left + middle.width / 2, y: middle.top + middle.height / 2 },
+      right: { x: right.left + right.width / 2, y: right.top + right.height / 2 }
+    }
+  })()`)
+  const mixed = await evalJs('window.__mixed')
+  for (const [label, point] of Object.entries(mixed)) {
+    await clickAt(point.x, point.y)
+    const detail = await evalJs('window.__T.selDetail()')
+    if (detail.inSecret || detail.inCode) throw new Error(`混排 ${label} 文本点击被重定向到区块：${JSON.stringify(detail)}`)
+  }
+  await send(ws, ++id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: mixed.left.x - 12, y: mixed.left.y, button: 'left' })
+  await send(ws, ++id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: mixed.left.x - 12, y: mixed.left.y, button: 'left', clickCount: 1 })
+  await send(ws, ++id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: mixed.left.x + 2, y: mixed.left.y, button: 'left', buttons: 1 })
+  await send(ws, ++id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: mixed.left.x + 2, y: mixed.left.y, button: 'left', clickCount: 1 })
+  const selectedText = await evalJs('getSelection().toString()')
+  if (!selectedText) throw new Error('混排行内区块时，普通文本拖选未形成选区')
 
   try { ws._sock.end() } catch { /* ignore */ }
 }

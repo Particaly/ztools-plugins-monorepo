@@ -3,7 +3,10 @@
  * 任一 API 缺失时按 docs/PLAN.md 的降级方案收敛，绝不抛到 UI 层。
  */
 import type {
-  AiChatMessage,
+  AddressExtractResult,
+  AddressModelDownloadResult,
+  AddressModelProgress,
+  AddressModelStatus,
   DynamicFeatureInput,
   FontFileRequest,
   FontFileResult,
@@ -819,6 +822,50 @@ export function createZtoolsPlatform(): PlatformApi {
         }
       }
     },
+    get addressModel() {
+      const api = z()
+      const p = preload()
+      // 模型落盘目录与字体缓存同源（pluginData），子目录区分开：snap-memo-models
+      if (!api || typeof api.getPath !== 'function' || !p || typeof p.addrModelStatus !== 'function') return null
+      const getPathLoose = api as unknown as { getPath(name: string): string }
+      const pluginData = safe(() => getPathLoose.getPath('pluginData'), '')
+      const dir = pluginData
+        ? `${pluginData.replace(/[\\/]+$/, '')}/snap-memo-models`
+        : (() => {
+            const userData = safe(() => api.getPath('userData'), '')
+            return userData ? `${userData.replace(/[\\/]+$/, '')}/snap-memo-models` : ''
+          })()
+      if (!dir) return null
+      return {
+        dir(): string | null {
+          return dir
+        },
+        async status(): Promise<AddressModelStatus | null> {
+          return safeAsync(async () => p.addrModelStatus(dir), null)
+        },
+        async download(onProgress?: (p: AddressModelProgress) => void): Promise<AddressModelDownloadResult> {
+          // preload 与本进程同上下文，回调可直接传（进度不需要跨进程序列化）
+          try {
+            const result = await p.addrModelDownload(dir, onProgress)
+            return result ?? { ok: false, error: '下载未返回结果' }
+          } catch (e) {
+            return { ok: false, error: e instanceof Error ? e.message : String(e) }
+          }
+        },
+        cancel(): void {
+          safe(() => p.addrModelCancel(), false)
+        },
+        async remove(): Promise<boolean> {
+          return safe(() => p.addrModelRemove(dir), false)
+        },
+        async extract(text: string): Promise<AddressExtractResult> {
+          return safeAsync(async () => p.addrModelExtract(dir, text), { ok: false, hits: [], error: '调用失败' })
+        },
+        hosts(): string[] {
+          return safe(() => (typeof p.ghProxyHosts === 'function' ? p.ghProxyHosts() : []), [])
+        }
+      }
+    },
     get hostData() {
       const p = preload()
       // 提取失败的中文 Error 由 preload 抛出并向上传递（导入入口捕获后提示原因），不在这里吞掉
@@ -841,28 +888,6 @@ export function createZtoolsPlatform(): PlatformApi {
         async recognize(dataUrl: string): Promise<string | null> {
           const result = await safeAsync(() => ocrFn(dataUrl), null)
           return extractOcrText(result)
-        }
-      }
-    },
-    get ai() {
-      const api = z()
-      // AI 能力 = 宿主 ztools.ai 非流式调用（走用户在宿主中配置的默认模型）
-      const aiFn = api?.ai
-      if (typeof aiFn !== 'function') return null
-      return {
-        async chat(messages: AiChatMessage[], opts?: { timeoutMs?: number }): Promise<string | null> {
-          const timeoutMs = opts?.timeoutMs ?? 8000
-          const result = aiFn({ messages: messages.map((m) => ({ role: m.role, content: m.content })) })
-          // 超时竞速：到时 abort 调用；await 的拒绝（含 abort 引发）统一收敛为 null
-          const timer = setTimeout(() => safe(() => result.abort(), undefined), timeoutMs)
-          try {
-            const reply = await result
-            return typeof reply?.content === 'string' && reply.content ? reply.content : null
-          } catch {
-            return null
-          } finally {
-            clearTimeout(timer)
-          }
         }
       }
     },

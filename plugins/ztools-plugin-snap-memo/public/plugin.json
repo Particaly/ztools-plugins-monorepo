@@ -8,6 +8,36 @@
   "main": "index.html",
   "preload": "preload/services.cjs",
   "logo": "logo.png",
+  "nativeAddr": {
+    "version": "1.1.0",
+    "minBytes": 1048576,
+    "targets": {
+      "win32-x64": {
+        "fileName": "addr_extractor-win32-x64.node",
+        "downloadUrl": "https://github.com/Particaly/ztools-plugins-monorepo/releases/download/binary-files/addr_extractor-win32-x64.node"
+      },
+      "win32-arm64": {
+        "fileName": "addr_extractor-win32-arm64.node",
+        "downloadUrl": "https://github.com/Particaly/ztools-plugins-monorepo/releases/download/binary-files/addr_extractor-win32-arm64.node"
+      },
+      "darwin-arm64": {
+        "fileName": "addr_extractor-darwin-arm64.node",
+        "downloadUrl": "https://github.com/Particaly/ztools-plugins-monorepo/releases/download/binary-files/addr_extractor-darwin-arm64.node"
+      },
+      "darwin-x64": {
+        "fileName": "addr_extractor-darwin-x64.node",
+        "downloadUrl": "https://github.com/Particaly/ztools-plugins-monorepo/releases/download/binary-files/addr_extractor-darwin-x64.node"
+      },
+      "linux-x64": {
+        "fileName": "addr_extractor-linux-x64.node",
+        "downloadUrl": "https://github.com/Particaly/ztools-plugins-monorepo/releases/download/binary-files/addr_extractor-linux-x64.node"
+      },
+      "linux-arm64": {
+        "fileName": "addr_extractor-linux-arm64.node",
+        "downloadUrl": "https://github.com/Particaly/ztools-plugins-monorepo/releases/download/binary-files/addr_extractor-linux-arm64.node"
+      }
+    }
+  },
   "development": {
     "main": "http://localhost:5183"
   },
@@ -16,7 +46,14 @@
       "code": "snap-memo",
       "explain": "打开速贴备忘，搜索后回车直接粘贴到当前应用",
       "icon": "logo.png",
-      "cmds": ["备忘", "备忘录", "memo", "片段", "snippet", "速贴"]
+      "cmds": [
+        "备忘",
+        "备忘录",
+        "memo",
+        "片段",
+        "snippet",
+        "速贴"
+      ]
     },
     {
       "code": "snap-memo-save",
@@ -58,7 +95,10 @@
       "code": "snap-memo-new",
       "explain": "新建备忘（自动预填剪贴板文本或图片）",
       "icon": "logo.png",
-      "cmds": ["新建备忘", "记一下"]
+      "cmds": [
+        "新建备忘",
+        "记一下"
+      ]
     }
   ]
 }

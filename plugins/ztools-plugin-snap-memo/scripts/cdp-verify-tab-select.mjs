@@ -360,6 +360,58 @@ async function main() {
   check('跨段 Shift+Tab：两段缩进都减回', /^<p>line one/.test(s9.html ?? '') && /<p>line two/.test(s9.html ?? ''), JSON.stringify(s9.html))
   check('跨段减缩进后选区仍在', !s9.collapsed, JSON.stringify(s9))
 
+  // 行首选区：新增缩进必须在选区外，选中内容仍精确为原来的文本
+  await openEditorWith('<p>123</p>')
+  await mouse('mouseMoved', 5, 5)
+  rects = await pRects()
+  await mouse('mouseMoved', rects[0].l + 4, (rects[0].t + rects[0].b) / 2)
+  await mouse('mousePressed', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await mouse('mouseReleased', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await sleep(150)
+  await evalJs(`(() => { const ed = document.querySelector('.rich-editor'); ed.focus(); const t = ed.querySelector('p').firstChild; const r = document.createRange(); r.setStart(t, 0); r.setEnd(t, 3); const s = getSelection(); s.removeAllRanges(); s.addRange(r) })()`)
+  await press('Tab')
+  let s11 = await selState()
+  check('行首选区 Tab 后只选中原文 123', s11.text === '123', JSON.stringify(s11))
+  check('行首选区 Tab 后新增空格不在选区内', /^<p>  123<\/p>$/.test(s11.html ?? '') && s11.start?.endsWith('@2') && s11.end?.endsWith('@5'), JSON.stringify(s11))
+
+  // 块首本身是行内格式元素：缩进空格须插在格式元素外侧
+  await openEditorWith('<p><strong>123</strong></p>')
+  rects = await pRects()
+  await mouse('mouseMoved', rects[0].l + 4, (rects[0].t + rects[0].b) / 2)
+  await mouse('mousePressed', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await mouse('mouseReleased', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await sleep(150)
+  await evalJs(`(() => { const ed = document.querySelector('.rich-editor'); ed.focus(); const t = ed.querySelector('strong').firstChild; const r = document.createRange(); r.setStart(t, 0); r.setEnd(t, 3); const s = getSelection(); s.removeAllRanges(); s.addRange(r) })()`)
+  await press('Tab')
+  let s14 = await selState()
+  check('块首强格式选区仍只选中 123', s14.text === '123', JSON.stringify(s14))
+  check('块首缩进空格插在 strong 外侧', /^<p>  <strong>123<\/strong><\/p>$/.test(s14.html ?? ''), JSON.stringify(s14.html))
+
+  // 非行首选区跨多个行内文本节点：恢复选区时不得因新增行首空格而偏移选中文字
+  await openEditorWith('<p>ab<strong>123</strong>cd</p>')
+  rects = await pRects()
+  await mouse('mouseMoved', rects[0].l + 4, (rects[0].t + rects[0].b) / 2)
+  await mouse('mousePressed', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await mouse('mouseReleased', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await sleep(150)
+  await evalJs(`(() => { const ed = document.querySelector('.rich-editor'); ed.focus(); const p = ed.querySelector('p'); const a = p.firstChild; const b = p.querySelector('strong').firstChild; const c = p.lastChild; const r = document.createRange(); r.setStart(a, 1); r.setEnd(c, 1); const s = getSelection(); s.removeAllRanges(); s.addRange(r) })()`)
+  await press('Tab')
+  let s12 = await selState()
+  check('跨行内文本节点缩进后选中文字内容不变', s12.text === 'b123c', JSON.stringify(s12))
+  check('非行首选区外仅增加块首空格', /^<p>  ab<strong>123<\/strong>cd<\/p>$/.test(s12.html ?? ''), JSON.stringify(s12))
+
+  // 无选区：插入两个空格后光标应停在空格与原文字之间
+  await openEditorWith('<p>123</p>')
+  rects = await pRects()
+  await mouse('mouseMoved', rects[0].l + 4, (rects[0].t + rects[0].b) / 2)
+  await mouse('mousePressed', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await mouse('mouseReleased', rects[0].l + 4, (rects[0].t + rects[0].b) / 2, { clickCount: 1 })
+  await sleep(150)
+  await evalJs(`(() => { const ed = document.querySelector('.rich-editor'); ed.focus(); const t = ed.querySelector('p').firstChild; const r = document.createRange(); r.setStart(t, 0); r.collapse(true); const s = getSelection(); s.removeAllRanges(); s.addRange(r) })()`)
+  await press('Tab')
+  let s13 = await selState()
+  check('无选区 Tab 插入两个空格并将光标置于其后', /^<p>  123<\/p>$/.test(s13.html ?? '') && s13.collapsed && s13.start?.endsWith('@2'), JSON.stringify(s13))
+
   // Mod+Tab 任何时候都缩进（未锁定）
   await openEditorWith('<p>mod tab test</p>')
   await evalJs(`

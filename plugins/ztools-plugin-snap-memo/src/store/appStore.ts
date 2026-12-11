@@ -35,6 +35,7 @@ import {
   IMAGE_MAX_BYTES,
   DEFAULT_SETTINGS,
   RICH_HTML_MAX_BYTES,
+  DEFAULT_ADDRESS_MODEL_STATE,
   type Group,
   type GroupFilter,
   type Memo,
@@ -44,12 +45,7 @@ import {
   type SmartCopyType
 } from '../core/types'
 import type { SmartMatch } from '../core/smartCopy/types'
-import {
-  buildLlmUserPrompt,
-  parseLlmResponse,
-  SMART_LLM_SYSTEM_PROMPT,
-  SMART_LLM_TIMEOUT_MS
-} from '../core/smartCopy/llm'
+import { parseAddressHits, SMART_ADDR_CACHE_MAX, SMART_ADDR_DEBOUNCE_MS } from '../core/smartCopy/address'
 import { dataUrlBytes, exceedsImageLimit, fnv1aHash, imageDimensions, normalizeImagePayload, parseDataUrl, base64ToBytes } from '../core/image'
 import {
   IMG_TOKEN_RE,
@@ -303,8 +299,10 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     ocrRunning: new Set<string>(),
     /** 智能复制「忽略这条」名单（内容的 FNV 哈希；展示层据此隐藏命中，相同内容不再标记）。 */
     smartIgnores: [] as string[],
-    /** LLM 辅助识别的会话级结果缓存（片段文本 FNV 哈希 → 命中；空数组也占位表示已完成）。 */
-    smartLlm: {} as Record<string, SmartMatch[]>
+    /** 地址模型识别的会话级结果缓存（段文本 FNV 哈希 → 命中；空数组也占位表示已完成）。 */
+    smartAddr: {} as Record<string, SmartMatch[]>,
+    /** 地址识别模型状态（下载进度 / 就绪 / 失败原因），真值在文件系统，这里只是 UI 镜像。 */
+    addrModel: { ...DEFAULT_ADDRESS_MODEL_STATE }
   })
 
   // 图片缓存访问顺序（LRU）；与对应缓存对象的键集合保持一致
@@ -517,6 +515,8 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     state.backupAt = backup?.savedAt ?? null
     reconcileKeywordFeatures()
     state.ready = true
+    // 地址识别模型：后台查一次安装状态（不联网）；此前已启用地址类型但模型缺失时自动补下载
+    void refreshAddrModel()
     // 首次安装自动播放一次新手引导（本机没看过才播）：此时 seed 数据已就位，锚点都能定位
     if (!repo.isTourDone()) state.tourStep = 0
   }
@@ -1876,13 +1876,6 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
 
   /** 「忽略这条」名单上限（条数）：FIFO 淘汰，防止单文档无限膨胀。 */
   const SMART_IGNORE_MAX = 500
-  /** LLM 结果会话缓存上限（条数）：超出淘汰最早写入的键。 */
-  const SMART_LLM_CACHE_MAX = 120
-  /** LLM 请求防抖毫秒数：渲染层连续触发时只发最后一次。 */
-  const SMART_LLM_DEBOUNCE_MS = 500
-
-  /** 在途 LLM 请求的防抖定时器（片段哈希 → timer），去重与防抖共用。 */
-  const smartLlmTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   /** 更新智能复制子设置（整体替换该键，保持 updateSetting 单一持久化通道）。 */
   function patchSmartCopySettings(patch: Partial<SmartCopySettings>): void {
@@ -1892,6 +1885,18 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
   /** 翻转单个识别类型开关（设置页与识别结果上的「此类型不再识别」共用）。 */
   function toggleSmartCopyType(type: SmartCopyType, on: boolean): void {
     patchSmartCopySettings({ types: { ...state.settings.smartCopy.types, [type]: on } })
+    // 地址类型依赖本地模型：首次启用即拉起下载（已就绪/已在下载/已下载但加载不了/本平台无产物时都不拉）
+    if (
+      type === 'address' &&
+      on &&
+      state.addrModel.supported &&
+      !state.addrModel.ready &&
+      !state.addrModel.loadError &&
+      state.addrModel.phase !== 'downloading' &&
+      state.addrModel.phase !== 'verifying'
+    ) {
+      void downloadAddrModel()
+    }
   }
 
   /** 「忽略这条」：按内容 FNV 哈希入名单并持久化（不存原文，敏感内容不落盘）。 */
@@ -1903,50 +1908,265 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
     if (!repo.saveSmartIgnores(next)) toast(t('toasts.saveFailed'), { kind: 'error' })
   }
 
+  // ---------- 地址识别模型（本地 addr_extractor.node）----------
+
+  /** 在途地址模型请求的防抖定时器（段文本哈希 → timer），去重与防抖共用。 */
+  const smartAddrTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  /** 把 preload 返回的状态镜像到 state（不改变下载阶段，只同步文件真值）。 */
+  function applyAddrModelStatus(status: Awaited<ReturnType<NonNullable<typeof platform.addressModel>['status']>>): void {
+    if (!status) return
+    const prevReady = state.addrModel.ready
+    const prevVersion = state.addrModel.version
+    // 「就绪」= 文件在 + 版本匹配 + 产物平台匹配 + 能加载：文件在但平台不符/加载失败不算可用，
+    // 否则每次渲染都会白跑一次注定失败的识别请求。
+    const usable = status.ready && !status.loadError
+    state.addrModel.supported = status.supported
+    state.addrModel.target = status.target
+    state.addrModel.ready = usable
+    state.addrModel.version = status.version
+    state.addrModel.bytes = status.bytes
+    state.addrModel.installedVersion = status.installedVersion
+    state.addrModel.loadError = status.loadError
+    if (usable) {
+      state.addrModel.phase = 'ready'
+      state.addrModel.error = ''
+    } else if (state.addrModel.phase !== 'downloading' && state.addrModel.phase !== 'verifying') {
+      // 下载/校验在途时不回退阶段：这两步由 downloadAddrModel 自己收尾
+      state.addrModel.phase = status.loadError ? 'error' : 'idle'
+      state.addrModel.error = status.loadError
+    }
+    // 模型被删除或换了版本：旧识别结果不再可信，整表丢弃（下次渲染重新请求）
+    if ((prevReady && !usable) || (prevVersion && status.version !== prevVersion)) {
+      state.smartAddr = {}
+    }
+  }
+
   /**
-   * 请求对片段做 LLM 辅助识别（RichText 渲染未覆盖片段时调用）：
-   * 条件不满足（总开关/LLM 开关关、平台无 AI、长度不符）直接跳过；
-   * 命中会话缓存或已有在途请求则去重；否则 500ms 防抖后发起。
-   * 异步 fire-and-forget：不阻塞渲染，失败静默降级为仅规则层（写入空结果占位避免重复请求）。
+   * 查询模型安装状态（只读文件，不联网）。启动时调用一次；
+   * 若用户此前已启用「地址」类型但模型缺失（如换了设备/被清理），自动补下载。
+   * 已下载但加载不了（典型是产物平台不对）不再自动重下：重下同一份文件只会空转。
    */
-  function requestSmartLlm(chunk: string): void {
+  async function refreshAddrModel(): Promise<void> {
+    const api = platform.addressModel
+    if (!api) {
+      state.addrModel = { ...DEFAULT_ADDRESS_MODEL_STATE }
+      return
+    }
+    state.addrModel.phase = 'checking'
+    try {
+      applyAddrModelStatus(await api.status())
+    } catch (e) {
+      state.addrModel.phase = 'error'
+      state.addrModel.error = e instanceof Error ? e.message : String(e)
+      return
+    }
+    if (
+      !state.addrModel.ready &&
+      !state.addrModel.loadError &&
+      state.addrModel.supported &&
+      state.settings.smartCopy.types.address
+    ) {
+      void downloadAddrModel()
+    }
+  }
+
+  /** 传输完成后安装校验的轮询间隔（毫秒）：以文件真值为准，不依赖下载回调是否返回。 */
+  const ADDR_VERIFY_POLL_MS = 1200
+  /** 安装校验总超时（毫秒）：到点仍不可用就明确报错，不让界面无限停在「校验中」。 */
+  const ADDR_VERIFY_TIMEOUT_MS = 20000
+
+  /**
+   * 下载并安装模型：进度写进 state（设置页进度条），字节收齐后转入「校验中」，
+   * 再以文件真值确认安装结果（见 startVerify）。
+   * 失败只提示不抛错；用户取消静默回退到 idle。
+   */
+  async function downloadAddrModel(): Promise<void> {
+    const api = platform.addressModel
+    if (!api) return
+    // 当前平台-架构没有产物：不下、也不留「正在下载」的假状态（设置页此时开关是置灰的）
+    if (!state.addrModel.supported) return
+    if (state.addrModel.phase === 'downloading' || state.addrModel.phase === 'verifying') return
+    // 下载回调与兜底轮询可能同时到达：一次下载只结算一次
+    let settled = false
+    let verifyTimer: ReturnType<typeof setInterval> | null = null
+    const stopVerify = (): void => {
+      if (verifyTimer === null) return
+      clearInterval(verifyTimer)
+      verifyTimer = null
+    }
+    /**
+     * 结算入口：成功给「已就绪」，失败/取消各自回退；重复调用无副作用。
+     * toastKey 允许把「下载失败」换成更贴切的文案（如已下载但加载不了）。
+     */
+    const settle = (
+      ok: boolean,
+      error = '',
+      cancelled = false,
+      toastKey = 'smartCopy.addressModelDownloadFailed'
+    ): void => {
+      if (settled) return
+      settled = true
+      stopVerify()
+      if (ok) {
+        state.addrModel.percent = 100
+        toast(t('smartCopy.addressModelDownloaded'), { kind: 'success' })
+        return
+      }
+      state.addrModel.percent = 0
+      state.addrModel.phase = cancelled ? 'idle' : 'error'
+      if (cancelled) return
+      state.addrModel.error = error
+      toast(t(toastKey, { detail: error }), { kind: 'error' })
+      // 失败后同步一次文件真值：「产物平台不对」这类失败文件其实已经落盘，状态要如实反映
+      // （已装版本 + 加载失败原因），否则按钮会一直显示「下载」并重复拉同一份文件
+      void api.status().then(
+        (status) => {
+          // 期间可能已经开始新一轮下载：阶段变了就不再回写
+          if (state.addrModel.phase !== 'error') return
+          if (status && (status.installedVersion || status.bytes > 0)) applyAddrModelStatus(status)
+        },
+        () => {
+          /* 查不到就保持当前失败提示 */
+        }
+      )
+    }
+    /**
+     * 字节收齐之后还有体积校验/改名/平台检查几步，任一步卡住下载回调就不会返回，
+     * 界面于是永远停在 100%——「终止插件重开才显示已就绪」正是这么来的。
+     * 这里按文件真值兜底轮询，判定口径与重启后的启动检查完全一致：
+     * 文件装好了就当场收尾，超时则明确报错而不是一直转圈。
+     */
+    const startVerify = (): void => {
+      if (verifyTimer !== null) return
+      const startedAt = Date.now()
+      verifyTimer = setInterval(() => {
+        if (settled) {
+          stopVerify()
+          return
+        }
+        void api.status().then(
+          (status) => {
+            if (settled) return
+            if (status) applyAddrModelStatus(status)
+            if (state.addrModel.ready) {
+              settle(true)
+              return
+            }
+            if (Date.now() - startedAt >= ADDR_VERIFY_TIMEOUT_MS) {
+              settle(
+                false,
+                state.addrModel.loadError || t('smartCopy.addressModelVerifyTimeout'),
+                false,
+                state.addrModel.loadError ? 'smartCopy.addressModelLoadFailed' : 'smartCopy.addressModelDownloadFailed'
+              )
+            }
+          },
+          () => {
+            /* 查询失败下一轮再试，超时兜底 */
+          }
+        )
+      }, ADDR_VERIFY_POLL_MS)
+    }
+
+    state.addrModel.phase = 'downloading'
+    state.addrModel.percent = 0
+    state.addrModel.error = ''
+    try {
+      const result = await api.download((p) => {
+        if (settled) return
+        state.addrModel.percent = p.percent
+        // 传输到 100% 只说明字节收齐了：切到「校验中」并开始兜底轮询，
+        // 别让进度条停在 100% 假装还在下载
+        if (p.percent >= 100 && state.addrModel.phase === 'downloading') {
+          state.addrModel.phase = 'verifying'
+          startVerify()
+        }
+      })
+      if (settled) return
+      if (result.ok) {
+        applyAddrModelStatus(result.status ?? (await api.status()))
+        if (state.addrModel.ready) settle(true)
+        else {
+          settle(
+            false,
+            state.addrModel.loadError || t('smartCopy.addressModelVerifyTimeout'),
+            false,
+            state.addrModel.loadError ? 'smartCopy.addressModelLoadFailed' : 'smartCopy.addressModelDownloadFailed'
+          )
+        }
+        return
+      }
+      settle(false, result.error ?? '', Boolean(result.cancelled))
+    } catch (e) {
+      settle(false, e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  /**
+   * 取消在途下载（进度条上的「取消下载」）。
+   * 只发中断信号，状态回退交给 downloadAddrModel 的结算入口（cancelled → idle）。
+   */
+  function cancelAddrModelDownload(): void {
+    platform.addressModel?.cancel()
+  }
+
+  /** 删除已下载的模型（同时关掉「地址」类型，避免开关开着却永远无命中）。 */
+  async function removeAddrModel(): Promise<void> {
+    const api = platform.addressModel
+    if (!api) return
+    const removed = await api.remove()
+    if (removed) {
+      state.smartAddr = {}
+      if (state.settings.smartCopy.types.address) toggleSmartCopyType('address', false)
+      toast(t('smartCopy.addressModelRemoved'), { kind: 'success' })
+    }
+    await refreshAddrModel()
+  }
+
+  /**
+   * 请求对整段文本做地址模型识别（RichText/RichHtml 渲染普通文本时调用）：
+   * 条件不满足（总开关/地址类型关、模型未就绪、平台无能力）直接跳过；
+   * 命中会话缓存或已有在途请求则去重；否则 300ms 防抖后发起。
+   * 异步 fire-and-forget：不阻塞渲染，失败静默降级为仅规则层（写空结果占位避免重复请求）。
+   */
+  function requestSmartAddress(text: string): void {
     const sc = state.settings.smartCopy
-    if (!sc.enabled || !sc.llmEnabled || platform.ai === null) return
-    const hash = fnv1aHash(chunk)
-    if (state.smartLlm[hash] || smartLlmTimers.has(hash)) return
-    smartLlmTimers.set(
+    if (!sc.enabled || !sc.types.address || !state.addrModel.ready) return
+    if (platform.addressModel === null) return
+    const hash = fnv1aHash(text)
+    if (state.smartAddr[hash] || smartAddrTimers.has(hash)) return
+    smartAddrTimers.set(
       hash,
       setTimeout(() => {
-        smartLlmTimers.delete(hash)
-        void runSmartLlm(hash, chunk)
-      }, SMART_LLM_DEBOUNCE_MS)
+        smartAddrTimers.delete(hash)
+        void runSmartAddress(hash, text)
+      }, SMART_ADDR_DEBOUNCE_MS)
     )
   }
 
-  /** 真正发起宿主 AI 调用并把解析回位后的命中写入会话缓存（响应式，渲染层自动合并）。 */
-  async function runSmartLlm(hash: string, chunk: string): Promise<void> {
-    if (state.smartLlm[hash]) return
+  /** 真正调用模型并把回位后的命中写入会话缓存（响应式，渲染层自动合并）。 */
+  async function runSmartAddress(hash: string, text: string): Promise<void> {
+    if (state.smartAddr[hash]) return
     try {
-      const raw = await platform.ai?.chat(
-        [
-          { role: 'system', content: SMART_LLM_SYSTEM_PROMPT },
-          { role: 'user', content: buildLlmUserPrompt(chunk) }
-        ],
-        { timeoutMs: SMART_LLM_TIMEOUT_MS }
-      )
-      // 片段本身来自"规则层未覆盖区间"，段内无规则命中可重叠，taken 传空
-      state.smartLlm[hash] = raw ? parseLlmResponse(raw, chunk, 0, []) : []
+      const result = await platform.addressModel?.extract(text)
+      state.smartAddr[hash] = result && result.ok ? parseAddressHits(result.hits, text) : []
+      // 识别失败但状态仍显示就绪（典型是二进制加载不了）：回查一次真值，
+      // 把 loadError 暴露到设置页，而不是对每段文本反复白跑一次注定失败的调用
+      if (result && !result.ok && state.addrModel.ready) {
+        const status = await platform.addressModel?.status()
+        if (status) applyAddrModelStatus(status)
+      }
     } catch {
-      state.smartLlm[hash] = []
+      state.smartAddr[hash] = []
     }
-    const keys = Object.keys(state.smartLlm)
-    if (keys.length > SMART_LLM_CACHE_MAX) {
-      for (const key of keys.slice(0, keys.length - SMART_LLM_CACHE_MAX)) delete state.smartLlm[key]
+    const keys = Object.keys(state.smartAddr)
+    if (keys.length > SMART_ADDR_CACHE_MAX) {
+      for (const key of keys.slice(0, keys.length - SMART_ADDR_CACHE_MAX)) delete state.smartAddr[key]
     }
   }
 
   // ---------- 敏感标记的临时展开 ----------
-
   /** 展开/收起某条目里的全部敏感片段（只影响本次列表停留，不改数据、不落盘）。 */
   function toggleReveal(id: string): void {
     if (state.revealSensitive.has(id)) state.revealSensitive.delete(id)
@@ -2860,7 +3080,11 @@ export function createAppStore(repo: Repository = createRepository(platform)) {
       patchSmartCopySettings,
       toggleSmartCopyType,
       ignoreSmartMatch,
-      requestSmartLlm,
+      requestSmartAddress,
+      refreshAddrModel,
+      downloadAddrModel,
+      cancelAddrModelDownload,
+      removeAddrModel,
       clearUsage,
       toggleReveal,
       isKbExpanded,

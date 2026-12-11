@@ -276,6 +276,33 @@ button {
   transform: translateX(16px);
 }
 
+/* 待生效（依赖项还在下载/校验，如地址识别模型）：旋钮停在半途转圈，就绪后才滑到最右。
+   表示「用户已经要求开启，但还差前置条件」，与单纯 on 区分开。 */
+.sm-switch.loading {
+  background: color-mix(in srgb, var(--sm-accent-fill) 45%, var(--sm-border-strong));
+  cursor: progress;
+}
+
+.sm-switch.loading::after {
+  transform: translateX(8px);
+  background: transparent;
+  border: 2px solid color-mix(in srgb, #fff 35%, transparent);
+  border-top-color: #fff;
+  animation: sm-switch-spin 0.8s var(--sm-ease-linear) infinite;
+}
+
+@keyframes sm-switch-spin {
+  to {
+    transform: translateX(8px) rotate(1turn);
+  }
+}
+
+/* 不可用（如依赖项在本平台没有产物）：与 .sm-btn:disabled 同口径 */
+.sm-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* 分组筛选：标签页语义，不用胶囊；激活态用底部 2px accent 卡签 */
 .sm-chip {
   display: inline-flex;

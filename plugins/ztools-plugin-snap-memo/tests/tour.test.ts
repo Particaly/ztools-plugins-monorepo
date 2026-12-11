@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
+  SUBINPUT_ANCHOR,
   TOUR_GAP,
   TOUR_MARGIN,
   TOUR_STEPS,
   computeTourPlacement,
   expandSpotlight,
-  tourAnchorSelector
+  tourAnchorSelector,
+  virtualAnchorRect
 } from '../src/core/tour'
 
 /** 统一场景：380×580 的插件窗口（与宿主窗口一致）。 */
@@ -24,14 +26,57 @@ describe('TOUR_STEPS', () => {
     expect(ids[0]).toBe('welcome')
   })
 
-  it('有锚点的步骤都能给出选择器，无锚点步骤用于居中卡片', () => {
+  it('真实锚点的步骤都能给出选择器，无锚点步骤用于居中卡片', () => {
     for (const step of TOUR_STEPS) {
-      if (step.anchor) expect(tourAnchorSelector(step.anchor)).toBe(`[data-tour="${step.anchor}"]`)
-      else expect(step.pad).toBe(0)
+      if (!step.anchor) {
+        expect(step.pad).toBe(0)
+        // 序号快贴是「讲特性」而不是「指某个控件」：居中卡片 + 自带演示
+        expect(step.id === 'quick' || step.id === 'mouse').toBe(true)
+      } else if (step.anchor === 'subinput') {
+        // 欢迎步指向宿主子输入框：视口外虚拟锚点，没有对应 DOM
+        expect(tourAnchorSelector(step.anchor)).toBeNull()
+        expect(virtualAnchorRect(step.anchor)).not.toBeNull()
+      } else {
+        expect(tourAnchorSelector(step.anchor)).toBe(`[data-tour="${step.anchor}"]`)
+        expect(virtualAnchorRect(step.anchor)).toBeNull()
+      }
     }
-    // 序号快贴是「讲特性」而不是「指某个控件」：居中卡片 + 自带演示
-    expect(TOUR_STEPS.find((s) => s.id === 'quick')?.anchor).toBeNull()
-    expect(TOUR_STEPS.find((s) => s.id === 'welcome')?.anchor).toBeNull()
+  })
+})
+
+describe('virtualAnchorRect', () => {
+  it('子输入框示意矩形贴视口顶，水平中心距左 225px', () => {
+    const rect = virtualAnchorRect('subinput')!
+    expect(rect.top).toBe(SUBINPUT_ANCHOR.top)
+    expect(rect.top).toBe(0)
+    expect(rect.height).toBe(SUBINPUT_ANCHOR.height)
+    expect(rect.left + rect.width / 2).toBeCloseTo(SUBINPUT_ANCHOR.centerX, 5)
+  })
+  it('示意条落在插件视口内：箭头正对子输入框中心', () => {
+    const rect = virtualAnchorRect('subinput')!
+    expect(rect.left).toBeGreaterThanOrEqual(0)
+    expect(rect.left + rect.width).toBeLessThanOrEqual(VW)
+    expect(rect.left + rect.width / 2).toBeCloseTo(SUBINPUT_ANCHOR.centerX, 5)
+  })
+
+  it('欢迎步只定位不挖洞：矩形贴视口顶，卡片定位在其下方、箭头向上', () => {
+    const step = TOUR_STEPS[0]!
+    // 组件对虚拟矩形同样走 expandSpotlight 外扩，但不落进高亮层（无洞）
+    const rect = expandSpotlight(virtualAnchorRect(step.anchor!)!, step.pad, VW, VH)
+    expect(rect.top).toBe(0)
+    const p = computeTourPlacement(rect, CARD_W, CARD_H, VW, VH)
+    expect(p.side).toBe('below')
+    expect(p.top).toBe(rect.top + rect.height + TOUR_GAP)
+    // 箭头指向子输入框中心线（夹进视口后落在卡片顶部边）
+    expect(p.arrow).toBeGreaterThan(0)
+    expect(p.arrow).toBeLessThan(CARD_W)
+  })
+
+  it('非虚拟锚点返回 null；subinput 之外没有其它虚拟锚点', () => {
+    expect(virtualAnchorRect('item')).toBeNull()
+    expect(virtualAnchorRect('hint')).toBeNull()
+    expect(virtualAnchorRect('new')).toBeNull()
+    expect(virtualAnchorRect('more')).toBeNull()
   })
 })
 
