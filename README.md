@@ -15,6 +15,15 @@
 | ztools-plugin-swap-file | [`plugins/ztools-plugin-swap-file`](plugins/ztools-plugin-swap-file) | 局域网文件分享，浏览器即可浏览 / 下载 / 上传 |
 | ztools-plugin-snap-memo | [`plugins/ztools-plugin-snap-memo`](plugins/ztools-plugin-snap-memo) | 速贴备忘：毫秒级检索备忘与常用片段，回车直接粘贴到当前应用，支持图文混排 / OCR / 拼音搜索 |
 
+## 目录约定
+
+| 目录 | 内容 | Git 策略 |
+| --- | --- | --- |
+| `plugins/` | 插件源码 | 正常跟踪 |
+| `media-projects/` | 插件宣传/教程等媒体工程（Remotion 视频项目等），如 `media-projects/snap-memo-video` | 只跟踪代码；渲染视频、录屏素材、截帧、日志等由各工程自己的 `.gitignore` 排除（如 `out/`、`public/rec/`） |
+
+后续新增同类型媒体工程也放在 `media-projects/` 下。
+
 ## 迁移说明
 
 各插件于 2026-10 从独立仓库（`Particaly/ztools-plugin-*` 等）迁移合并入本仓库。历史已重写到各自子目录下，查看某个插件的完整历史：

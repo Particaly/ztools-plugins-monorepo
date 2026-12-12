@@ -1,0 +1,32 @@
+{
+  "name": "snap-memo-video",
+  "version": "1.0.0",
+  "private": true,
+  "description": "速贴备忘 snap-memo 使用教程演示视频（Remotion 程序化渲染）",
+  "type": "module",
+  "scripts": {
+    "dev": "remotion studio",
+    "render": "remotion render SnapMemoTutorial out/snap-memo-tutorial.mp4",
+    "render:preview": "remotion render SnapMemoTutorial out/preview.mp4 --scale=0.5 --frames=0-180",
+    "still": "remotion still SnapMemoTutorial out/thumbnail.png --frame=60",
+    "record": "node scripts/record-takes.mjs",
+    "record:open": "node scripts/open-host.mjs",
+    "assets": "node scripts/prepare-assets.mjs",
+    "pipeline": "npm run record && npm run assets",
+    "render:real": "remotion render SnapMemoRealTutorial out/snap-memo-tutorial-real.mp4",
+    "still:real": "remotion still SnapMemoRealTutorial out/real-still.png",
+    "upgrade": "remotion upgrade"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.410",
+    "@remotion/google-fonts": "4.0.410",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "4.0.410"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "ffmpeg-static": "^5.3.0",
+    "typescript": "^5.6.3"
+  }
+}

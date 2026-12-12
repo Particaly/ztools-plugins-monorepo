@@ -1,0 +1,192 @@
+[
+  {
+    "id": "01-home",
+    "title": "插件首屏",
+    "duration": 7.944000005722046,
+    "width": 1200,
+    "height": 957,
+    "header": 87,
+    "fps": 30,
+    "actions": [
+      {
+        "t": 1797018175.975,
+        "type": "move",
+        "target": "plugin",
+        "x": 735,
+        "y": 303.25000762939453,
+        "at": 2.295
+      },
+      {
+        "t": 1797018177.456,
+        "type": "move",
+        "target": "plugin",
+        "x": 171.33594131469727,
+        "y": 685.2500009536743,
+        "at": 3.776
+      },
+      {
+        "t": 1797018179.775,
+        "type": "move",
+        "target": "plugin",
+        "x": 144.85156631469727,
+        "y": 1024.5781559944153,
+        "at": 6.095
+      }
+    ]
+  },
+  {
+    "id": "02-search",
+    "title": "拼音检索",
+    "duration": 10.188999891281128,
+    "width": 1200,
+    "height": 957,
+    "header": 87,
+    "fps": 30,
+    "actions": [
+      {
+        "t": 1797016261.989,
+        "type": "type",
+        "target": "host",
+        "text": "zj",
+        "at": 1.447
+      },
+      {
+        "t": 1797016269.818,
+        "type": "move",
+        "target": "plugin",
+        "x": 870,
+        "y": 318.25000762939453,
+        "at": 9.276
+      }
+    ]
+  },
+  {
+    "id": "03-paste",
+    "title": "回车粘贴",
+    "duration": 7.891999959945679,
+    "width": 1200,
+    "height": 957,
+    "header": 87,
+    "fps": 30,
+    "actions": [
+      {
+        "t": 1797016300.099,
+        "type": "type",
+        "target": "host",
+        "text": "地址",
+        "at": 1.396
+      },
+      {
+        "t": 1797016301.319,
+        "type": "key",
+        "key": "Enter",
+        "target": "host",
+        "at": 2.616
+      }
+    ]
+  },
+  {
+    "id": "04-quick",
+    "title": "序号快贴",
+    "duration": 8.92300009727478,
+    "width": 1200,
+    "height": 957,
+    "header": 87,
+    "fps": 30,
+    "actions": [
+      {
+        "t": 1797017302.238,
+        "type": "key",
+        "key": "Alt",
+        "mode": "down",
+        "target": "host",
+        "at": 1.516
+      },
+      {
+        "t": 1797017303.818,
+        "type": "move",
+        "target": "plugin",
+        "x": 587.5234680175781,
+        "y": 685.2500009536743,
+        "at": 3.096
+      },
+      {
+        "t": 1797017304.288,
+        "type": "key",
+        "key": "6",
+        "target": "host",
+        "at": 3.566
+      },
+      {
+        "t": 1797017304.291,
+        "type": "key",
+        "key": "Alt",
+        "mode": "up",
+        "target": "host",
+        "at": 3.569
+      }
+    ]
+  },
+  {
+    "id": "05-fill",
+    "title": "占位符填空",
+    "duration": 7.190999984741211,
+    "width": 1200,
+    "height": 957,
+    "header": 87,
+    "fps": 30,
+    "actions": [
+      {
+        "t": 1797019523.895,
+        "type": "type",
+        "target": "host",
+        "text": "发货",
+        "at": 1.36
+      },
+      {
+        "t": 1797019525.112,
+        "type": "key",
+        "key": "Enter",
+        "target": "host",
+        "at": 2.577
+      },
+      {
+        "t": 1797019527.832,
+        "type": "move",
+        "target": "plugin",
+        "x": 600,
+        "y": 532.5,
+        "at": 5.297
+      },
+      {
+        "t": 1797019527.832,
+        "type": "click",
+        "target": "plugin",
+        "x": 600,
+        "y": 532.5,
+        "at": 5.297
+      },
+      {
+        "t": 1797019528.295,
+        "type": "key",
+        "key": "a",
+        "mode": "press",
+        "at": 5.76
+      },
+      {
+        "t": 1797019528.796,
+        "type": "type",
+        "target": "plugin",
+        "text": "李雷",
+        "at": 6.261
+      },
+      {
+        "t": 1797019529.432,
+        "type": "key",
+        "key": "Enter",
+        "mode": "press",
+        "at": 6.897
+      }
+    ]
+  }
+]
