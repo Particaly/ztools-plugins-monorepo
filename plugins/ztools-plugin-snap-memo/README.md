@@ -8,7 +8,7 @@
 
 _拼音搜索 · 图文混排 · OCR 检索 · 序号快贴 · 占位符 · 富文本编辑_
 
-[![版本 1.0.1](https://img.shields.io/badge/v-1.0.1-blue)](CHANGELOG.md) [![Windows、macOS 和 Linux](https://img.shields.io/badge/OS-Win%2FmacOS%2FLinux-blue)](#平台与安装) [![ZTools 插件](https://img.shields.io/badge/ZTools-%E6%8F%92%E4%BB%B6-orange)](https://github.com/ZToolsCenter/ZTools)
+[![版本 1.1.0](https://img.shields.io/badge/v-1.1.0-blue)](CHANGELOG.md) [![Windows、macOS 和 Linux](https://img.shields.io/badge/OS-Win%2FmacOS%2FLinux-blue)](#平台与安装) [![ZTools 插件](https://img.shields.io/badge/ZTools-%E6%8F%92%E4%BB%B6-orange)](https://github.com/ZToolsCenter/ZTools)
 
 </div>
 
