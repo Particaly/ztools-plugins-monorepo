@@ -22,7 +22,7 @@ interface HelpRow {
   desc: string
 }
 
-/** 随当前修饰键更新帮助，Shift 在编辑正文时仍用于字符输入。 */
+/** 随当前修饰键更新帮助，选用 Shift 时说明正文中的序号优先规则。 */
 const sections = computed(() => {
   const quickMod = quickModifierKeyLabel(
     props.store.state.settings.quickKeyModifier,

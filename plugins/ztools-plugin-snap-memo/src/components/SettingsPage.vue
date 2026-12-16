@@ -354,11 +354,12 @@ const SKIN_LABEL_KEY: Record<SkinId, string> = {
         <div class="row">
           <div class="row-text">
             <span class="row-label">{{ t('settingsPage.quickKeyModifier') }}</span>
-            <span class="row-hint">{{
-              store.state.settings.quickKeyModifier === 'shift'
-                ? t('settingsPage.quickKeyModifierShiftHint')
-                : t('settingsPage.quickKeyModifierHint')
-            }}</span>
+            <span class="row-hint" aria-live="polite">
+              <strong v-if="store.state.settings.quickKeyModifier === 'shift'" class="shift-hint">
+                {{ t('settingsPage.quickKeyModifierShiftHint') }}
+              </strong>
+              <template v-else>{{ t('settingsPage.quickKeyModifierHint') }}</template>
+            </span>
           </div>
           <div class="sm-seg">
             <button
@@ -671,6 +672,11 @@ const SKIN_LABEL_KEY: Record<SkinId, string> = {
   font-size: var(--sm-font-xs);
   color: var(--sm-text-3);
   line-height: 1.45;
+}
+
+.shift-hint {
+  color: var(--sm-warning-text);
+  font-weight: 500;
 }
 
 .row-control {

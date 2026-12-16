@@ -578,7 +578,7 @@ function onPointerDown(): void {
   if (subInputBlurred) quickPointerUsed = true
 }
 
-/** 模态层优先，编辑器序号只交给当前展开的菜单或工具栏，未命中的按键保留原有行为。 */
+/** 模态层优先。正文聚焦时先匹配当前菜单或工具栏的序号（含 Shift 组合），未命中再交给编辑器。 */
 function onGlobalKeydown(e: KeyboardEvent): void {
   if (isComposing(e)) return
   const mod = isMac ? e.metaKey : e.ctrlKey
@@ -717,13 +717,12 @@ function onGlobalKeydown(e: KeyboardEvent): void {
     return
   }
 
-  // 工具弹层独占序号，关闭后恢复工具栏。正文和链接输入框里的 Shift 仍用于输入大写和符号。
+  // 工具弹层独占序号，关闭后恢复工具栏。链接输入框仍保留 Shift 输入。
   if (store.state.view === 'editor') {
     const modifier = store.state.settings.quickKeyModifier
     const scope = store.state.editorPop ? 'popover' : 'toolbar'
-    const typingWithShift = modifier === 'shift' && isTypingTarget(e) &&
-      (!store.state.editorPop || (store.state.editorPop === 'link' && e.target instanceof Element && e.target.tagName === 'INPUT'))
-    if (!typingWithShift && activateEditorQuickKey(e, modifier, store.computed.editorQuickKeys.value, scope)) {
+    const typingLink = modifier === 'shift' && store.state.editorPop === 'link' && e.target instanceof HTMLInputElement
+    if (!typingLink && activateEditorQuickKey(e, modifier, store.computed.editorQuickKeys.value, scope)) {
       e.preventDefault()
       e.stopPropagation()
       return

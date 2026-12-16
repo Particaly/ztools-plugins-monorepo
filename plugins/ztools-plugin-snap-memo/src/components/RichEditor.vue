@@ -210,13 +210,11 @@ watch(
   { flush: 'post' }
 )
 
-const bodyFocused = ref(false)
 const linkInputFocused = ref(false)
-/** 只显示当前层的键帽。正文或链接输入框聚焦时，Shift 留给大写和符号。 */
+/** 正文聚焦时照常显示当前层的序号。链接输入框保留 Shift 输入，不显示对应键帽。 */
 const showToolKeys = computed(() => {
   const state = props.store.state
-  const typingWithShift = state.settings.quickKeyModifier === 'shift' &&
-    ((!pop.value && bodyFocused.value) || (pop.value === 'link' && linkInputFocused.value))
+  const typingWithShift = state.settings.quickKeyModifier === 'shift' && pop.value === 'link' && linkInputFocused.value
   return state.view === 'editor' && state.quickKeysVisible &&
     props.store.computed.editorQuickKeys.value.length > 0 && !typingWithShift &&
     !props.titleEditing && !contextOpen.value &&
@@ -2362,8 +2360,6 @@ onBeforeUnmount(() => {
       role="textbox"
       aria-multiline="true"
       :data-placeholder="placeholder ?? ''"
-      @focusin="bodyFocused = true"
-      @focusout="bodyFocused = false"
       @beforeinput="onBeforeInput"
       @input="onInput"
       @keydown="onKeydown"
