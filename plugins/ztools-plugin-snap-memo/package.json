@@ -16,6 +16,7 @@
     "verify": "npm run typecheck && npm run lint && npm run test && npm run build"
   },
   "dependencies": {
+    "animejs": "^5.0.1",
     "nanoid": "^5.0.9",
     "overlayscrollbars": "^2.17.0",
     "pinyin-pro": "^3.26.0"
