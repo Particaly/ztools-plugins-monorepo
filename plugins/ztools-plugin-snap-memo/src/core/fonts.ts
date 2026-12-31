@@ -1,7 +1,7 @@
 /**
  * 应用字体：中文「阿里巴巴普惠体 3.0」+ 英文「Maple Mono」。
  * 完整中文字体数十 MB，不打进安装包：安装后首次启动由 preload 从 npmmirror
- * （cnpm 同源）下载字体包 tgz 提取所需字重，缓存到宿主 pluginData；
+ * （cnpm 同源）下载字体包 tgz 提取所需字重，缓存到宿主共享字体目录；
  * jsDelivr 单文件直链作兜底源。之后每次启动直接读本地缓存，经 FontFace API
  * 注册（不走 CSS @font-face，规避相对路径/CSP/跨域问题）。
  * 任一环节不可用（浏览器开发态 / 宿主缺能力 / 网络失败）都静默回退
@@ -90,20 +90,29 @@ export async function ensureAppFonts(platform: PlatformApi): Promise<void> {
     if (!fonts || !dataDir) return
     const results = await fonts.ensureFiles(buildFontRequests(dataDir))
     if (!results) return
-    results.forEach((result, index) => {
-      if (result.ok && result.base64) registerFontFace(APP_FONTS[index], result.base64)
-    })
+    await Promise.all(results.map((result, index) => {
+      if (result.ok && result.base64) return registerFontFace(APP_FONTS[index], result.base64)
+    }))
   } catch (e) {
     console.warn('[snap-memo] 应用字体加载失败，使用系统回退字体', e)
   }
 }
 
-/** base64 → 二进制 → FontFace 注册；宿主缺 FontFace/atob 或解码失败时静默跳过。 */
-function registerFontFace(def: AppFontDef, base64: string): void {
-  if (typeof FontFace === 'undefined' || typeof atob !== 'function') return
+/** 优先使用原生 Base64 解码，旧宿主回退到预分配字节数组，注册失败保留系统字体。 */
+async function registerFontFace(def: AppFontDef, base64: string): Promise<void> {
+  if (typeof FontFace === 'undefined') return
   try {
-    const bytes = Uint8Array.from(atob(base64), (ch) => ch.charCodeAt(0))
-    document.fonts.add(new FontFace(def.family, bytes, { weight: def.weight }))
+    const decoder = Uint8Array as typeof Uint8Array & { fromBase64?: (source: string) => Uint8Array }
+    let bytes: Uint8Array
+    if (decoder.fromBase64) {
+      bytes = decoder.fromBase64(base64)
+    } else {
+      const binary = atob(base64)
+      bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    }
+    const face = new FontFace(def.family, bytes, { weight: def.weight })
+    document.fonts.add(await face.load())
   } catch (e) {
     console.warn('[snap-memo] 字体注册失败', def.family, def.weight, e)
   }

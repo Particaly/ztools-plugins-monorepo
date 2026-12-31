@@ -421,7 +421,7 @@ function listStoredImages(dir) {
 
 // ---- 字体缓存与下载（中文普体 3.0 + 英文 Maple Mono，清单见 src/core/fonts.ts）----
 // 字体不打进安装包：首次启动由渲染层下发清单，这里在 Node 侧下载（无 CORS）到
-// 宿主 pluginData 缓存，之后每次启动直接读缓存。全部能力只在白名单约束内开放。
+// 宿主 userData 的共享字体目录，之后每次启动直接读缓存。全部能力只在白名单约束内开放。
 
 /** 允许缓存的字体扩展名。 */
 const FONT_EXT_WHITELIST = new Set(['woff2', 'woff', 'ttf', 'otf'])
@@ -573,6 +573,61 @@ function extractTarMembers(tarBuf, wantedBasenames) {
   return out
 }
 
+/** 从旧版独立缓存复用固定的四个字重。优先硬链接，跨卷时再复制，原文件保留。 */
+async function reuseLegacyFonts(items, dir) {
+  const roots = new Set([path.resolve(dir, '../../..')])
+  try {
+    const plugin = window.ztools.getPath('pluginData')
+    if (plugin && path.isAbsolute(plugin)) roots.add(plugin)
+  } catch { /* 旧宿主可能仅支持 userData */ }
+  for (const item of items) {
+    const name = path.basename(item.path)
+    if (!/^(maple-mono-latin-(400|600)-normal\.woff2|AlibabaPuHuiTi-3-(55-Regular|75-SemiBold)\.ttf)$/.test(name)) continue
+    if (fs.existsSync(item.path)) continue
+    for (const root of roots) {
+      const old = path.join(root, 'snap-memo-fonts', name)
+      const buf = readValidFontFile(old)
+      if (!buf) continue
+      try { await fs.promises.link(old, item.path) } catch { writeFontFileAtomic(item.path, buf) }
+      break
+    }
+  }
+}
+
+/** 与 f-provider 约定同一批下载锁。等待者复查缓存，五分钟以上的异常遗留锁才回收。 */
+async function ensureFontFiles(items) {
+  if (!Array.isArray(items) || !items.length || !items[0]?.path) return ensureFontFilesUnlocked(items)
+  const dir = path.dirname(items[0].path)
+  if (!path.normalize(dir).endsWith(path.join('ztools-shared', 'fonts', 'v1'))) {
+    return ensureFontFilesUnlocked(items)
+  }
+  for (const item of items) {
+    assertValidPath(item.path)
+    assertFontExt(item.path)
+    if (path.dirname(item.path) !== dir) throw new Error('字体缓存目录不一致')
+  }
+  await fs.promises.mkdir(dir, { recursive: true })
+  const lock = path.join(dir, 'download.lock')
+  const until = Date.now() + 60000
+  let owner
+  while (!owner && Date.now() < until) {
+    try { owner = await fs.promises.open(lock, 'wx') } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      const stat = await fs.promises.stat(lock).catch(() => null)
+      if (stat && Date.now() - stat.mtimeMs > 300000) await fs.promises.unlink(lock).catch(() => {})
+      else await new Promise(resolve => setTimeout(resolve, 200))
+    }
+  }
+  if (!owner) return ensureFontFilesUnlocked(items.map(({ path }) => ({ path, sources: [] })))
+  try {
+    await reuseLegacyFonts(items, dir)
+    return await ensureFontFilesUnlocked(items)
+  } finally {
+    await owner.close()
+    await fs.promises.unlink(lock).catch(() => {})
+  }
+}
+
 /**
  * 批量确保字体文件存在并返回 base64（渲染层经 FontFace API 注册，见 src/core/fonts.ts）。
  * items: [{ path, sources }]；sources 按优先级尝试：
@@ -582,7 +637,7 @@ function extractTarMembers(tarBuf, wantedBasenames) {
  * 已有合法缓存直接读文件返回，不联网。返回与 items 对齐的
  * [{ ok: true, base64 } | { ok: false, error }]；单个失败不影响其余。
  */
-async function ensureFontFiles(items) {
+async function ensureFontFilesUnlocked(items) {
   if (!Array.isArray(items)) {
     throw new Error('参数必须是数组')
   }
@@ -633,7 +688,9 @@ async function ensureFontFiles(items) {
           let members = membersCache.get(src.url)
           if (!members) {
             const gz = await fetchBuffer(src.url, FONT_TARBALL_MAX_BYTES)
-            members = extractTarMembers(zlib.gunzipSync(gz), wantedByTarball.get(src.url) || new Set())
+            // 大包解压交给线程池，保持首屏可操作。
+            const tar = await require('node:util').promisify(zlib.gunzip)(gz, { maxOutputLength: 128 * 1024 * 1024 })
+            members = extractTarMembers(tar, wantedByTarball.get(src.url) || new Set())
             membersCache.set(src.url, members)
           }
           buf = members.get(base) ?? null

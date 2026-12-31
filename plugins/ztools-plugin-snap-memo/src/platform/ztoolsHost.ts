@@ -796,21 +796,16 @@ export function createZtoolsPlatform(): PlatformApi {
       pickSaveAndWrite,
       pickImage
     },
+    /** 返回两个插件约定的共享字体目录，其他插件数据仍按原目录隔离。 */
     get fonts() {
       const api = z()
       const p = preload()
-      // pluginData（插件独立数据目录）尚未收录进 ztools-api-types 1.0.3，宿主实际支持，这里放宽取名
+      // userData 是与 f-provider 共用的宿主根目录，旧版宿主仍可单独使用 pluginData。
       if (!api || typeof api.getPath !== 'function' || !p || typeof p.ensureFontFiles !== 'function') return null
       const getPathLoose = api as unknown as { getPath(name: string): string }
-      // 首选 pluginData；宿主未提供时退回宿主 userData（snap-memo-fonts 前缀避免与其他插件冲突）
-      const pluginData = safe(() => getPathLoose.getPath('pluginData'), '')
-      const dir = pluginData
-        ? `${pluginData}/snap-memo-fonts`
-        : (() => {
-            const userData = safe(() => api.getPath('userData'), '')
-            return userData ? `${userData}/snap-memo-fonts` : ''
-          })()
-      if (!dir) return null
+      const base = safe(() => api.getPath('userData'), '') || safe(() => getPathLoose.getPath('pluginData'), '')
+      if (!base) return null
+      const dir = `${base.replace(/[\\/]+$/, '')}/ztools-shared/fonts/v1`
       return {
         dataDir(): string {
           return dir
@@ -824,7 +819,7 @@ export function createZtoolsPlatform(): PlatformApi {
     get addressModel() {
       const api = z()
       const p = preload()
-      // 模型落盘目录与字体缓存同源（pluginData），子目录区分开：snap-memo-models
+      // 模型仍使用插件独立目录 snap-memo-models。
       if (!api || typeof api.getPath !== 'function' || !p || typeof p.addrModelStatus !== 'function') return null
       const getPathLoose = api as unknown as { getPath(name: string): string }
       const pluginData = safe(() => getPathLoose.getPath('pluginData'), '')

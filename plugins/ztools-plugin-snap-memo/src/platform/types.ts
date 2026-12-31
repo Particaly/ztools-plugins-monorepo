@@ -27,7 +27,7 @@ export interface DynamicFeatureInput {
 /** 字体文件下载源：tarball=npm 包 tgz（member 为包内目标文件，按 basename 匹配提取）；file=单文件直链。 */
 export type FontSource = { kind: 'file'; url: string } | { kind: 'tarball'; url: string; member: string }
 
-/** 字体缓存请求：path 为字体缓存目标绝对路径（pluginData 下），sources 按优先级排列。 */
+/** 字体缓存请求：path 为字体缓存目标绝对路径（优先使用宿主共享目录），sources 按优先级排列。 */
 export interface FontFileRequest {
   path: string
   sources: FontSource[]
@@ -275,7 +275,7 @@ export interface PlatformApi {
 
   /**
    * 应用字体（中文普体 3.0 + 英文 Maple Mono）本地缓存：见 core/fonts.ts。
-   * 宿主缺 pluginData/preload 能力时为 null（浏览器开发态），调用方回退系统字体栈。
+   * 宿主缺数据路径或 preload 能力时为 null（浏览器开发态），调用方回退系统字体栈。
    */
   fonts: {
     /** 插件持久数据目录绝对路径（缓存字体文件的父目录）；不可用返回 null。 */

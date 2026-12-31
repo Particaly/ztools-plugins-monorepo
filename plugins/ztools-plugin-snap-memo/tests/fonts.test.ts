@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createZtoolsPlatform } from '../src/platform/ztoolsHost'
 import { APP_FONTS, buildFontRequests, FONT_FAMILY_CN, FONT_FAMILY_EN } from '../src/core/fonts'
 
 /** 提取 URL / member 路径的最后一段。 */
@@ -37,11 +38,27 @@ describe('应用字体清单', () => {
     }
   })
 
+  it('宿主优先使用共享目录，只有缺少 userData 时才退回插件目录', () => {
+    // 模拟不同版本宿主，未支持的路径允许返回空字符串。
+    const getPath = vi.fn((key: string): string => key === 'userData' ? 'C:/host/' : 'C:/plugin/')
+    vi.stubGlobal('window', { ztools: { getPath }, snapMemoFs: { ensureFontFiles: vi.fn() } })
+    try {
+      const platform = createZtoolsPlatform()
+      expect(platform.fonts?.dataDir()).toBe('C:/host/ztools-shared/fonts/v1')
+      getPath.mockImplementation(key => key === 'pluginData' ? 'C:/plugin/' : '')
+      expect(platform.fonts?.dataDir()).toBe('C:/plugin/ztools-shared/fonts/v1')
+      getPath.mockReturnValue('')
+      expect(platform.fonts).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('buildFontRequests 以数据目录拼接缓存路径，并与清单对齐', () => {
-    const items = buildFontRequests('C:/pluginData/snap-memo-fonts/')
+    const items = buildFontRequests('C:/host/ztools-shared/fonts/v1/')
     expect(items).toHaveLength(APP_FONTS.length)
     items.forEach((item, i) => {
-      expect(item.path).toBe(`C:/pluginData/snap-memo-fonts/${APP_FONTS[i].file}`)
+      expect(item.path).toBe(`C:/host/ztools-shared/fonts/v1/${APP_FONTS[i].file}`)
       expect(item.sources).toEqual(APP_FONTS[i].sources)
     })
   })
