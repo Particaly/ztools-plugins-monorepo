@@ -245,7 +245,7 @@ function groupsOf(r: SyncRecordRow) {
                       <div v-if="!r.ops.length" class="note-line">{{ r.status === 'yielded' ? '另一设备正在同步，本次未做任何改动' : '本次没有文件改动' }}</div>
                       <div v-if="r.adopted > 0" class="note-line">另有 {{ r.adopted }} 个文件两侧内容一致，已自动对齐记录</div>
                       <div v-if="r.registryAdopted?.length" class="note-line" :title="r.registryAdopted.join('、')">从云端安装插件：{{ r.registryAdopted.join('、') }}</div>
-                      <div v-if="r.registryRemoved?.length" class="note-line" :title="r.registryRemoved.join('、')">清理失效插件登记：{{ r.registryRemoved.join('、') }}</div>
+                      <div v-if="r.registryRemoved?.length" class="note-line" :title="r.registryRemoved.join('、')">已移除插件 {{ r.registryRemoved.join('、') }}</div>
                       <div v-if="r.deferredConflicts > 0" class="note-line">{{ r.deferredConflicts }} 个冲突待处理，处理后自动同步</div>
                       <div v-if="r.deleteHeld > 0" class="note-line">{{ r.deleteHeld }} 项删除待确认，确认前不会删除任何文件</div>
                       <div v-if="r.errors.length" class="grp grp-err">

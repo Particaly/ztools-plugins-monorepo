@@ -25,7 +25,10 @@ import { createScheduler, sweepSchedulerTimers } from './scheduler.mts'
 import type { SchedulerFacade } from './scheduler.mts'
 import { getHostPorts, setHostPorts, HOST_TRASH_MISSING_MESSAGE } from './host.mts'
 import { describeZtoolsPluginsSync, pickRunningPluginWriteRels, pickUninstalledAsarRels, pluginDisplayInfoFor, selfPluginEntityRel } from './ztools-plugins.mts'
-import { getRegistryReconcileState, parseManifest, pickActiveAsarBases, reconcilePluginRegistry, REGISTRY_MANIFEST_NAME, ZTOOLS_REGISTRY_KEY } from './ztools-registry.mts'
+import {
+  getRegistryReconcileState, mergePluginChanges, parseManifest, pickActiveAsarBases, preparePluginUpdates, prepareRegistryRound,
+  reconcilePluginRegistry, REGISTRY_MANIFEST_NAME, ZTOOLS_REGISTRY_KEY, type RegistryRound,
+} from './ztools-registry.mts'
 import type {
   DavCapabilities,
   DeleteBatch,
@@ -612,6 +615,10 @@ async function deleteLocalOne(dir: DirCfg, rel: string, origName?: string): Prom
     const runningHint = dir && dir.id === ZTOOLS_PLUGINS_DIR_ID ? '（该文件对应的插件可能正在运行，停止后下次同步自动完成）' : ''
     const err: any = new Error(`无法删除「${rel}」：未能放入回收站，文件已保留${runningHint}`)
     err.detail = msg
+    if (e?.code === 'EBUSY' || /\bEBUSY\b/.test(String(msg))) err.code = 'EBUSY'
+    // Windows 上已卸载的 ASAR 也可能仍被占用。宿主经 IPC 转发回收站错误时
+    // 可能只留下这句文本。只标记回收站调用本身，不能误判同步取消或 WAL 写入失败。
+    err.trashInterrupted = err.code === 'EBUSY' || (!e?.code && /(?:^|:\s*)Operation was aborted\.?$/i.test(String(msg)))
     throw err
   }
   // 防御：trashItem 成功返回但文件仍在（异常宿主实现）按失败处理，
@@ -986,6 +993,8 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
   const roundStartAt = Date.now()
   let roundSummary: any = null
   let roundError: any = null
+  let registryRound: RegistryRound | undefined
+  let activeAsars: Set<string> | undefined
   try {
     // 【实验：ZTools 插件同步】授权闸（「只同步已安装列表」的前置）：已安装列表
     // 指认不可得（高级权限未批准 / 旧宿主 / 注册表与 manifest 双双不可读）时，
@@ -999,8 +1008,9 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
     // 15s 兜底超时防宿主 IPC 病理性挂起拖死轮次（超时按列表不可得处理，安全
     // 方向）；预演轮同样受闸 —— 预演必须如实反映「授权前什么都不传」的现实。
     if (dir && dir.id === ZTOOLS_PLUGINS_DIR_ID) {
-      const installed = await Promise.race([readActiveAsarBasenames(dir.localPath), sleep(15000).then(() => new Set<string>())])
-      if (!installed || installed.size === 0) {
+      const store = await storage.openDirStore({ localPath: dir.localPath, remotePath: dir.remotePath })
+      const list = await Promise.race([readPluginList(dir.localPath, store), sleep(15000).then(() => null)])
+      if (!list) {
         roundSummary = {
           uploaded: 0,
           downloaded: 0,
@@ -1022,8 +1032,19 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
         logNote('插件同步：已安装列表不可得（等待高级权限授权），本轮跳过；批准后自动开始')
         return roundSummary
       }
+      activeAsars = list.asars
+      if (list.records) {
+        registryRound = await prepareRegistryRound(dir.localPath, store, list.records, runningSelfEntityRel(dir.localPath),
+          handlers?.hints?.dryRun === true, list.bootstrap)
+        if (registryRound) {
+          const removed = new Set(registryRound.changes.filter(c => c.removed).map(c => c.name))
+          for (const { name, entity } of registryRound.owned) {
+            if (removed.has(name) && /\.asar$/i.test(entity)) activeAsars.add(entity)
+          }
+        }
+      }
     }
-    roundSummary = await runSyncRound(cfg, dir, prefs, handlers)
+    roundSummary = await runSyncRound(cfg, dir, prefs, handlers, registryRound, activeAsars)
     return roundSummary
   } catch (e: any) {
     roundError = e
@@ -1057,7 +1078,6 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
   } finally {
     // 正常 / 异常 / 取消 / 崩溃注入（同进程内注入不是真死）一律放行后续轮次 ——
     // 崩溃注入只模拟「进程死亡」的收尾语义，真实场景进程已不存在、Map 随之消失
-    ROUND_IN_FLIGHT.delete(mutexKey)
     // 同步记录落盘（best-effort，任何异常都不影响轮次结果的上抛）：
     // 崩溃注入路径跳过 —— 模拟进程死亡不做任何收尾，记录同样不写；
     // 并发让位轮（concurrent）在上方提前 return，不经过本 finally
@@ -1076,7 +1096,7 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
         let registry: { adopted: string[]; removed: string[] } | null = null
         if (dir && dir.id === ZTOOLS_PLUGINS_DIR_ID && !cancelled && !(handlers && handlers.hints && handlers.hints.dryRun === true)) {
           try {
-            const r = await Promise.race([reconcilePluginRegistry(dir.localPath), sleep(15000).then(() => null)])
+            const r = await Promise.race([reconcilePluginRegistry(dir.localPath, registryRound, roundSummary?.permissionWait), sleep(15000).then(() => null)])
             if (r && ((r.adopted && r.adopted.length > 0) || (r.removed && r.removed.length > 0))) {
               registry = { adopted: r.adopted || [], removed: r.removed || [] }
               notifyRegistryOutcome(registry)
@@ -1092,6 +1112,7 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
         /* 同步记录写入失败无害：纯展示性审计信息 */
       }
     }
+    ROUND_IN_FLIGHT.delete(mutexKey)
     // 摘要离开引擎前剥离内部采集器引用：__syncOps 只服务于同步记录落盘，
     // 不得随 round-end 事件进渲染层、更不能被渲染层持久化进配置（非展示字段）
     if (roundSummary) delete roundSummary.__syncOps
@@ -1109,7 +1130,7 @@ function notifyRegistryOutcome(registry: { adopted: string[]; removed: string[] 
   try {
     const parts: string[] = []
     if (registry.adopted.length > 0) parts.push(`已从云端安装插件 ${registry.adopted.join('、')}`)
-    if (registry.removed.length > 0) parts.push(`已清理失效插件登记 ${registry.removed.join('、')}`)
+    if (registry.removed.length > 0) parts.push(`已移除插件 ${registry.removed.join('、')}`)
     getHostPorts().notify(`WebDAV 同步：${parts.join('；')}`)
   } catch (_) {
     /* 通知失败无害 */
@@ -1379,6 +1400,9 @@ interface TransferGuards {
  *      对齐由结构保证，不存在双列表失步。
  */
 interface RoundContext {
+  registryRound?: RegistryRound
+  activeAsars?: Set<string>
+  removedEntities?: Set<string>
   cfg: EngineCfg
   dir: DirCfg
   prefs: EnginePrefs
@@ -2151,8 +2175,10 @@ function makeRoundContext(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, handl
  * 同步单个目录的轮次编排层：引导 → 扫描 → 规划 → 两道闸 → 执行 → 收尾。
  * 各阶段函数只经 ctx 交互，三个隐性不变量见 RoundContext 头注释。
  */
-async function runSyncRound(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, handlers: SyncHandlers): Promise<any> {
+async function runSyncRound(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, handlers: SyncHandlers, registryRound?: RegistryRound, activeAsars?: Set<string>): Promise<any> {
   const ctx = makeRoundContext(cfg, dir, prefs, handlers)
+  ctx.registryRound = registryRound
+  ctx.activeAsars = activeAsars
   await roundBootstrap(ctx)
   // 轮次体包进 try/finally：释放锁的 finally 覆盖全部退出路径 —— 正常结束 / 轮次
   // error（含 CIRCUIT_OPEN 熔断终止）/ shouldAbort 取消。未持锁（空轮 / 纯下载轮 /
@@ -2350,6 +2376,7 @@ async function roundBody(ctx: RoundContext): Promise<any> {
   await applyScanGates(ctx)
   await consumeCapabilities(ctx)
   await buildNfcViews(ctx)
+  if (ctx.registryRound) await planPluginRemovals(ctx, ctx.registryRound)
   await buildRoundPlan(ctx)
   await planRoundPassOne(ctx)
   await planRoundPassTwo(ctx)
@@ -2482,7 +2509,7 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
   // 列表（注册表 ∪ manifest 指认）说了算，目录里累积的旧版本 / 未登记 asar 不
   // 再参与同步 —— 本地不上传、云端不下载、基线残留不参与规划（规划层的
   // excludeMatcher 跳过与用户排除同语义：「本轮不可见」≠「两侧已删」）。指认
-  // 集合需要现读注册表 / manifest（见 readActiveAsarBasenames），而匹配器在扫描
+  // 集合取轮首注册表 / manifest 快照（见 readPluginList），而匹配器在扫描
   // 期间就被两侧消费，因此用两段式：第一段在这里以空集包装匹配器（扫描期间恒
   // 放行，行为与无过滤一致）；第二段在扫描完成后回填精确 rel 集合并裁剪两侧
   // 扫描表（见下方回填点 —— 位于任何规划消费之前）。两侧同规则的安全不变量由
@@ -2500,7 +2527,9 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
       logNote(`插件同步：本插件自身（${selfRel}）正在运行，已排除同步 —— 自身的更新请走宿主安装 / 升级流程`)
     }
     const userMatcher = ctx.excludeMatcher
-    ctx.excludeMatcher = (rel: string) => staleAsar!.has(rel) || (!!userMatcher && userMatcher(rel))
+    ctx.excludeMatcher = (rel: string) => staleAsar!.has(rel) ||
+      (!!selfRel && (rel.startsWith(selfRel + '/') || rel.startsWith(selfRel + '.unpacked/'))) ||
+      (!!userMatcher && userMatcher(rel))
   }
   const capsPromise = getSyncCapabilities(ctx.cfg, ctx.dir.remotePath)
   // 本地脏路径快速核对：仅 watch 来源 hints、脏集非空
@@ -2509,7 +2538,12 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
   // watcher 用的 id（`${instanceId}:${dirId}`），扫描成功后据此清理脏集。
   const hints = ctx.handlers && ctx.handlers.hints
   const dirtyList =
-    hints && hints.source === 'watch' && Array.isArray(hints.dirtyPaths) ? (hints.dirtyPaths as string[]) : null
+    hints && hints.source === 'watch' && Array.isArray(hints.dirtyPaths) ? [...hints.dirtyPaths] : null
+  // 轮首的清单改写发生在 watcher 快照之后，快速扫描也必须核对清单本身。
+  if (dirtyList?.length && ctx.registryRound) {
+    if (!dirtyList.includes(REGISTRY_MANIFEST_NAME)) dirtyList.push(REGISTRY_MANIFEST_NAME)
+    for (const rel of ctx.registryRound.reinstalledAsars) if (!dirtyList.includes(rel)) dirtyList.push(rel)
+  }
   const useDirty = !!dirtyList && dirtyList.length > 0 && dirtyList.length <= DIRTY_SCAN_MAX && ctx.store.loadedOk
   // etagSkipUsed：本轮是否把 scan-cache 的集合 etag 表传给了远端扫描（子集合
   // etag 未变即跳过其 PROPFIND）。Promise.all 必然先等扫描
@@ -2563,14 +2597,12 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
   ctx.caps = caps
   ctx.remoteScan = remoteScan
   // 【实验：ZTools 插件同步】未安装 asar 过滤第二段（匹配器包装见上方）：判定
-  // 输入 = 两侧顶层 asar 的并集 + 已安装列表指认（readActiveAsarBasenames：注册表
-  // ∪ manifest）。指认为空的轮次已在 syncDirectory 授权闸整体跳过，正常到此指认
-  // 必非空；这里的空集分支只是闸门判定与过滤判定之间指认被清空的防御形态
-  //（按不过滤处理，下一轮授权闸接管）。裁剪只发生在扫描内存表上 —— 本机文件、
+  // 输入 = 两侧顶层 asar 的并集 + 轮首清单。合法空数组表示没有已安装的 asar，
+  // 此时全部过滤。裁剪只发生在扫描内存表上 —— 本机文件、
   // 云端文件、基线条目都不删不改；云端历史遗留的旧版本只是从此不再参与同步
   //（规划层跳过基线残留，不产生任何删除决策）。
   if (staleAsar) {
-    const installed = await readActiveAsarBasenames(ctx.dir.localPath)
+    const installed = ctx.activeAsars!
     const asarRels: string[] = []
     for (const rel of ctx.localScan.files.keys()) {
       if (!rel.includes('/') && /\.asar$/i.test(rel)) asarRels.push(rel)
@@ -2578,7 +2610,7 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
     for (const rel of ctx.remoteScan.files.keys()) {
       if (!rel.includes('/') && /\.asar$/i.test(rel)) asarRels.push(rel)
     }
-    for (const rel of pickUninstalledAsarRels(asarRels, installed)) staleAsar.add(rel)
+    for (const rel of installed.size ? pickUninstalledAsarRels(asarRels, installed) : asarRels) staleAsar.add(rel)
     if (staleAsar.size > 0) {
       for (const rel of staleAsar) {
         await maybeYield() // 数百过滤条目的裁剪循环分片让出（与既有循环同规格）
@@ -2663,34 +2695,23 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
 
 }
 /**
- * 读取「已安装列表指认的 asar 实体」文件名集合（basename，插件同步未安装 asar
- * 过滤的指认来源，见 scanBothSides 与 pickUninstalledAsarRels）。两个来源尽力
- * 而为、各自独立降级：
- *   - 本机注册表（internal:db-get）：宿主已安装列表的权威；需要用户在宿主设置
- *     页授权高级权限 —— 未授权 / 旧宿主 / 任何失败 → 跳过（直接调用不会触发
- *     授权申请，申请是注册表对账 reconcileCore 的专职，每轮自动提交）；
- *   - manifest 投影文件（随目录同步的普通文件，无需权限即可读）：本机注册表
- *     之外再并上他机安装记录（含实体尚未落盘的在途记录，正是「该下载哪个文件」
- *     的指认）；缺失 / 损坏 → 跳过。
- * 两来源交给 pickActiveAsarBases 做**按插件名的折叠裁决**（每名至多一个 basename，
- * 与轮末对账写回的 collapseRegistryDuplicates 同一裁决）：历史污染形态下同一
- * 插件可能有多个版本的记录，而过滤判定发生在轮初、折叠写回在轮末且以权限批准
- * 为前提 —— 指认侧自己折叠才能保证任何一轮只认一个版本。绝不上抛：并集为空 =
- * 本机拿不到任何指认，授权闸（syncDirectory）据此整轮跳过插件同步，绝不做
- * 文件名 / 版本号猜测。
- * @param pluginsDir 插件实体目录绝对路径（manifest 所在处）
- * @returns 指认的 asar 文件名集合（可能为空集）
+ * 授权闸、卸载判定与扫描使用同一份宿主快照。读取失败不等于用户卸载了全部插件。
+ * 旧宿主没有 internal 时仍允许按已有清单过滤，但不能生成卸载操作。
  */
-async function readActiveAsarBasenames(pluginsDir: string): Promise<Set<string>> {
-  const registryRecords: any[] = []
+async function readPluginList(pluginsDir: string, store: storage.DirStateStore) {
+  const internal = getHostPorts().internal
+  let records: any[] | null = null
+  let bootstrap = false
   try {
-    const internal = getHostPorts().internal
     if (internal) {
-      const records = await internal.dbGet(ZTOOLS_REGISTRY_KEY)
-      if (Array.isArray(records)) registryRecords.push(...records)
+      const got = await internal.dbGet(ZTOOLS_REGISTRY_KEY)
+      // 宿主尚未创建注册表时 dbGet 返回 null。只允许首次引导，不能据此推断卸载。
+      bootstrap = got == null && !store.meta.pluginRegistry
+      if (!Array.isArray(got) && !bootstrap) return null
+      records = bootstrap ? [] : got
     }
   } catch {
-    /* 未授权 / 旧宿主：退 manifest 投影 */
+    return null
   }
   let manifestRecords: any[] = []
   try {
@@ -2699,7 +2720,8 @@ async function readActiveAsarBasenames(pluginsDir: string): Promise<Set<string>>
   } catch {
     /* manifest 缺失 / 损坏：按无投影处理 */
   }
-  return pickActiveAsarBases(registryRecords, manifestRecords)
+  const asars = pickActiveAsarBases(records ?? [], manifestRecords)
+  return records || asars.size ? { records, asars, bootstrap } : null
 }
 
 // ---------- 运行中插件预检（自保护 + 询问卸载 + 跳过） ----------
@@ -2942,6 +2964,41 @@ async function buildNfcViews(ctx: RoundContext): Promise<void> {
     (!ctx.store.meta.lastDeepVerifyAt || Date.now() - Number(ctx.store.meta.lastDeepVerifyAt) > Math.max(1, Number(ctx.prefs.deepVerifyDays) || 7) * 86400000)
 
 }
+/** 只在清单更新时预读卸载代次，避免离线设备先上传旧版或删掉刚重装的版本。
+ * 实体仍由常规任务执行，保留回收站、删除阈值、运行中预检和 WebDAV 条件写。 */
+async function planPluginRemovals(ctx: RoundContext, round: RegistryRound): Promise<void> {
+  const remote = ctx.remoteByNfc.get(REGISTRY_MANIFEST_NAME)
+  if (remote && !remote.isDir && remoteChangedVs(remote, ctx.store.get(REGISTRY_MANIFEST_NAME))) {
+    if (remote.size > 16 * 1024 * 1024) throw new Error('云端插件清单过大，已暂停插件同步')
+    const response = await davRequest(ctx.cfg, 'GET', joinRemote(ctx.dir.remotePath, REGISTRY_MANIFEST_NAME))
+    if (response.status !== 200) throw new Error('无法读取云端插件清单，本轮暂停同步')
+    const manifest = parseManifest(response.body?.toString('utf-8') ?? '')
+    round.changes = mergePluginChanges(round.changes, manifest?.changes)
+  }
+  const removed = new Set(round.changes.filter(c => c.removed).map(c => c.name))
+  if (!removed.size) return
+  const live = new Set(round.owned.filter(r => !removed.has(r.name)).map(r => nfc(r.entity)))
+  const entities = new Set<string>()
+  for (const { name, entity } of round.owned) {
+    if (!removed.has(name) || live.has(nfc(entity))) continue
+    entities.add(nfc(entity))
+    if (/\.asar$/i.test(entity)) entities.add(nfc(entity + '.unpacked'))
+  }
+  ctx.removedEntities = entities
+  // 只有清单、尚未在本机安装过的插件也不能再下载；没有本机依据时只跳过，不删文件。
+  const skip = new Set<string>()
+  for (const { removed, entity } of round.changes) {
+    const key = nfc(entity)
+    if (!removed || entities.has(key) || live.has(key)) continue
+    skip.add(key)
+    if (/\.asar$/i.test(key)) skip.add(key + '.unpacked')
+  }
+  if (skip.size) {
+    const exclude = ctx.excludeMatcher
+    ctx.excludeMatcher = rel => skip.has(rel.split('/')[0]) || !!exclude?.(rel)
+  }
+}
+
 /** 阶段 6：计划组装（三侧 key 并集）与进度分母定格。 */
 async function buildRoundPlan(ctx: RoundContext): Promise<void> {
   // 6. 规划：变化判定（含 hash 消歧）→ 决策 → 生成传输任务
@@ -2958,8 +3015,17 @@ async function buildRoundPlan(ctx: RoundContext): Promise<void> {
     if (rEntry && rEntry.isDir) continue // 目录条目不参与文件决策（上传时自动建目录）
     const l = ctx.localByNfc.get(rel) || null
     const r = rEntry || null
-    const m = ctx.store.get(rel)
-    ctx.plan.push({ rel, l, r, m })
+    // 预演时重装不会实际清除旧基线，规划仍按新安装处理。
+    const m = ctx.registryRound?.reinstalledAsars.has(rel) ? null : ctx.store.get(rel)
+    const uninstall = ctx.removedEntities?.has(rel.split('/')[0])
+    // 离线期间升级可能换了目录。宿主能确认本机安装包或目录入口 plugin.json
+    // 的归属。其余没有同步基线的目录文件视为本机数据，既不删除也不上传。
+    if (uninstall && !m && rel.includes('/')) {
+      const localEntry = l && !r && rel.endsWith('/plugin.json') &&
+        ctx.registryRound?.owned.some(({ entity }) => rel === nfc(entity) + '/plugin.json')
+      if (!localEntry) continue
+    }
+    ctx.plan.push({ rel, l, r, m, uninstall })
   }
   ctx.summary.totalFiles = ctx.plan.length
   ctx.planByRel = new Map(ctx.plan.map((it) => [it.rel, it]))
@@ -3207,7 +3273,7 @@ async function planRoundPassOne(ctx: RoundContext): Promise<void> {
   //（delete-* / upload / download 均不再入队，整对由一条改名任务承担）—— 因此
   // 大批量改名不会触发批量删除闸（改名不是删除）。回落条件见 computeRenamePairs 头注释。
   ctx.renamePairs = await computeRenamePairs({
-    plan: ctx.plan,
+    plan: ctx.removedEntities ? ctx.plan.filter(it => !it.uninstall) : ctx.plan,
     store: ctx.store,
     caseSkip: ctx.caseSkip,
     mode: ctx.mode,
@@ -3328,7 +3394,13 @@ async function planRoundPassTwo(ctx: RoundContext): Promise<void> {
     // 一次性拉取（增量/全量）不强制（该方向不做任何上传）。
     const forcedUpload =
       ctx.forceUploads.has(it.rel) && !!l && ctx.opHint !== 'pull' && ctx.opHint !== 'pull-full' && ctx.mode !== 'download' && !ctx.caseSkip.has(it.rel)
-    const act = forcedUpload ? 'upload' : resolvedKeep ? 'keep' : decideAction(it.rel, l, r, m, ctx.mode, { ...flags, oneshot: ctx.opHint }).act
+    // 明确卸载优先于普通文件的「另一侧有更新就恢复」。两端都在时先清理云端，
+    // 下轮再清理本机残留。无关文件、大小写冲突、一次性单向操作不强制删除。
+    let act = forcedUpload ? 'upload' : resolvedKeep ? 'keep' : decideAction(it.rel, l, r, m, ctx.mode, { ...flags, oneshot: ctx.opHint }).act
+    if (it.uninstall) {
+      if (caseHit || ctx.opHint) continue
+      act = r ? 'delete-remote' : l ? 'delete-local' : 'clean'
+    }
 
     // 大小写冲突（4.5）：涉及的文件跳过一切传输 / 冲突 / 收敛动作；删除传播放行
     //（用户删除其一正是消除冲突的手段）；错误已在 4.5 逐组上报，此处静默跳过。
@@ -3592,6 +3664,12 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
             // 同步记录：电脑侧删除落地成功
             ctx.recordSyncOp({ op: 'delete-local', rel: it.rel })
             ctx.localDeletedRels.add(it.rel) // 空目录清理候选（本地侧祖先目录）
+          }).catch((error: any) => {
+            if (!it.uninstall || !ctx.registryRound || !/^[^/]+\.asar$/i.test(it.rel) || !error?.trashInterrupted) throw error
+            // 已通过删除确认和运行中预检。runOp 已写 abort，保留文件和基线，
+            // 轮末仍按卸载移除登记，下轮继续尝试回收，避免同轮反复打扰。
+            ctx.registryRound.deferredAsars.add(it.rel)
+            ctx.recordSyncOp({ op: 'delete-local', rel: it.rel, ok: false, err: '插件包待清理，下次同步重试' })
           }),
         'delete-local',
         0,
@@ -3622,7 +3700,9 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
               })
             }
             await ctx.crashHook({ rel: it.rel, act: 'delete-remote' })
-            await commitDel()
+            // 云端清单可能先于文件删除到达。两边都在时保留基线，直到下一轮
+            // 本机也已移除，否则目录文件会被当成从未同步过的本机数据。
+            if (!it.uninstall || !it.l) await commitDel()
             const pd = ctx.store.getPending(it.rel)
             if (pd && pd.kind === 'delete') ctx.store.clearPending(it.rel)
             ctx.summary.deleted++
@@ -3650,7 +3730,7 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
    *    （本地删除是用户自己的动作，引擎不反向恢复），计入 deleteKept。
    */
   const consumeKeepChoice = (entry: any) => {
-    if (entry.act === 'delete-local' && entry.it.l) {
+    if (entry.act === 'delete-local' && entry.it.l && !entry.it.uninstall) {
       ctx.summary.deleteRestored++
       ctx.pushUploadTransfer(entry.it, true)
     } else {
@@ -3715,7 +3795,7 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
       // 自动恢复删除传播；delete-remote（重建窗口内本地删除）暂缓至保护解除。
       // 用户显式确认过的删除在上方已放行，不受保护拦截。
       ctx.summary.deleteRootGuard++
-      if (entry.act === 'delete-local' && it.l) ctx.pushUploadTransfer(it)
+      if (entry.act === 'delete-local' && it.l && !it.uninstall) ctx.pushUploadTransfer(it)
       continue
     }
     freshDeletes.push(entry)
@@ -3735,6 +3815,15 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
     ctx.store.setDeleteBatch(buildDeleteBatch(undecidedMembers, Date.now()))
   } else {
     for (const entry of freshDeletes) pushDeleteTransfer(entry)
+  }
+  // 大批量卸载需要用户先确认。暂缓上传清单，防止其他设备提前执行尚未批准的删除。
+  if (ctx.summary.deleteHeld && ctx.deletePlanItems.some(({ it, act }) =>
+    it.uninstall && act === 'delete-remote' && undecidedMembers.has(it.rel))) {
+    const index = ctx.tasks.findIndex(t => t.rel === REGISTRY_MANIFEST_NAME && t.kind === 'upload')
+    if (index >= 0) {
+      ctx.transferBytesTotal -= ctx.tasks[index].bytes
+      ctx.tasks.splice(index, 1)
+    }
   }
   // 范围决策剪枝 + 快照清理（仅扫描完整轮：扫描不完整时「零匹配 / 无未决策」
   // 不可信 —— 残缺的远端列表会把「还没看到」误判成「情形已消失」）。剪枝：
@@ -4154,7 +4243,8 @@ async function gateRunningPluginWrites(ctx: RoundContext): Promise<void> {
   const items: PluginRunningPromptItem[] = []
   for (const [entityPath, rel] of hits) {
     const info = pluginDisplayInfoFor(records, rel, ctx.dir.localPath)
-    items.push({ name: (info && info.name) || rel, ...(info && info.logo ? { logo: info.logo } : {}), rel, entityPath })
+    const removal = ctx.removedEntities?.has(nfc(rel))
+    items.push({ name: (info && info.name) || rel, ...(info && info.logo ? { logo: info.logo } : {}), rel, entityPath, ...(removal ? { removal } : {}) })
   }
   // 询问（调度器只对手动轮 + 渲染层在线转发；后台轮 / 超时 / 抛错一律 skip）
   const ask = ctx.handlers && ctx.handlers.onPluginRunning
@@ -4198,6 +4288,9 @@ async function gateRunningPluginWrites(ctx: RoundContext): Promise<void> {
   // uninstall：走宿主卸载流程 —— 先停止运行实例、移除注册记录，实体文件**直接
   // 删除（不经回收站）**，deleteData:false 保留插件使用数据；云端若有新版本，
   // 本轮随后的传输与轮末对账会自动带入并重新登记（卸载 → 同步 → 安装一次完成）。
+  if (ctx.registryRound) {
+    await preparePluginUpdates(ctx.registryRound, new Set(items.filter(it => !it.removal).map(it => it.rel)))
+  }
   for (const p of hits.keys()) {
     try {
       const r = await plugins.uninstall(p)

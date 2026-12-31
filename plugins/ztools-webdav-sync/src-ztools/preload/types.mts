@@ -562,7 +562,7 @@ export interface RegistryReconcileResult {
   status: 'ok' | 'noop' | 'pending' | 'denied' | 'unavailable' | 'error'
   /** 本轮从 manifest / 孤儿实体新登记的插件名列表 */
   adopted: string[]
-  /** 本轮经两轮幽灵核验后移除注册记录的插件名列表 */
+  /** 本轮同步卸载或经两轮幽灵核验后移除注册记录的插件名列表 */
   removed: string[]
   /** 本轮是否改写了 manifest 文件（改写会触发 watcher → 下一轮上传） */
   wroteManifest: boolean
@@ -577,6 +577,8 @@ export interface RegistryReconcileResult {
  * 卸载操作的数据源）。一个运行中的插件实体（顶层 asar 或目录）只产出一条。
  */
 export interface PluginRunningPromptItem {
+  /** 其他设备已卸载该插件，确认后不再重新安装。 */
+  removal?: boolean
   /** 插件展示名（注册表 / manifest 记录的 title，回落 name；无记录时为实体文件名） */
   name: string
   /**

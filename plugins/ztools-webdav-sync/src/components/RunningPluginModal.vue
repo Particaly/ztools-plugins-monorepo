@@ -24,8 +24,10 @@ const plugins = computed(() => {
 /** 加载失败的图标地址集合（回退通用插件图标；reactive Set 驱动模板重渲染） */
 const brokenLogos = reactive(new Set<string>())
 
-/** 「重新安装并同步」：卸载这些插件（保留插件数据），随即自动同步云端版本并重新安装 */
-function reinstall() {
+const hasRemoval = computed(() => plugins.value.some(it => it.removal))
+const hasUpdate = computed(() => plugins.value.some(it => !it.removal))
+
+function confirmSync() {
   store.resolvePluginPrompt('uninstall')
 }
 
@@ -39,8 +41,8 @@ function skip() {
   <Transition name="modal-pop">
     <AppModal
       v-if="prompt"
-      title="这些插件将被重新安装"
-      subtitle="它们正在运行，文件被占用，需要先卸载旧版本才能完成同步"
+      :title="hasRemoval ? (hasUpdate ? '确认卸载和更新插件' : '确认同步卸载') : '这些插件将被重新安装'"
+      subtitle="这些插件正在运行，需要先关闭并卸载才能完成同步"
       :width="420"
       :show-close="false"
       :close-on-mask="false"
@@ -64,20 +66,23 @@ function skip() {
             />
             <AppIcon v-else name="box" :size="14" class="shrink-0 text-ink-3" />
             <span class="truncate font-medium">{{ it.name }}</span>
+            <span v-if="hasRemoval" class="ml-auto shrink-0 text-ink-2">{{ it.removal ? '卸载' : '重新安装' }}</span>
           </div>
         </div>
         <div class="text-[11px] leading-[1.5] text-ink-2">
-          卸载会关闭这些插件并移除旧版本文件（<b>保留插件数据</b>），随后自动同步云端版本并重新安装 —— 完成后重新打开即可使用。未保存的工作可能丢失，请先确认。
+          <template v-if="hasRemoval">其他设备已卸载的插件也会从本机移除。</template>
+          <template v-if="hasUpdate">需要更新的插件会重新安装云端版本。</template>
+          同步会<b>保留插件数据</b>。请先保存工作，避免丢失未保存的内容。
         </div>
         <div class="text-[11px] leading-[1.4] text-ink-4">
-          选择「暂不处理」时，本轮跳过这些插件的更新（其余文件照常同步），下次同步会再次询问。
+          选择「暂不处理」会跳过这些插件，其余文件照常同步。
         </div>
       </div>
 
       <template #footer>
-        <AppButton title="本轮跳过这些插件的更新（文件保持原样），下次同步再试" @click="skip">暂不处理</AppButton>
+        <AppButton title="本轮跳过这些插件，下次同步再试" @click="skip">暂不处理</AppButton>
         <span class="flex-spacer" />
-        <AppButton variant="primary" pad="0 14px" title="卸载这些插件（保留数据），同步并重新安装" @click="reinstall">重新安装并同步</AppButton>
+        <AppButton variant="primary" pad="0 14px" @click="confirmSync">{{ hasRemoval ? (hasUpdate ? '确认并同步' : '确认卸载') : '重新安装并同步' }}</AppButton>
       </template>
     </AppModal>
   </Transition>

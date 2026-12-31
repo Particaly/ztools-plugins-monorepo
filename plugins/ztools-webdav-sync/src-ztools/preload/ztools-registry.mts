@@ -19,7 +19,8 @@
 //
 // 设计约束：
 //   - manifest 是注册表的**投影**不是权威：本机注册表对本机已有记录保持权威
-//     （安装 / 升级 / 禁用状态由宿主自己写），manifest 只补「本机没有的名字」；
+//     （安装 / 升级 / 禁用状态由宿主自己写）。卸载与重装按名字合并代次，
+//     只有本机确认装过的插件才能产生卸载记录，未下载的云端记录不能反推卸载。
 //     manifest 改写仅发生在「本轮注册表确有变化」或「盘上 manifest 缺失 / 损坏」
 //     时 —— A 删 B 留（删除决策未落地）期间两侧按差异轮流改写会造成 manifest
 //     无限对传，按变化驱动写可自然收敛。
@@ -29,14 +30,15 @@
 //   - manifest 兼容性只向前不向后：盘上 manifest 版本高于本插件认识的范围时
 //     整体冻结 manifest 维护（不采纳不重写），避免旧版本插件把新格式降级覆盖。
 //
-// 本文件是叶子模块：仅依赖 node 内置 / host.mts / ztools-plugins.mts，
-// vitest 直载源码与 esbuild 单文件产物双通道通用。
+// 实体的磁盘操作走 original-fs，只有读取未知 ASAR 内的 plugin.json 才需要 Electron 的 fs 补丁。
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { getHostPorts } from './host.mts'
+import { fs as diskFs } from './svc/base.mts'
 import type { InternalPermissionPort, InternalRegistryPort } from './host.mts'
 import { ztoolsPluginsDir } from './ztools-plugins.mts'
+import type { DirStateStore } from './store.mts'
 import type { InternalApiPermissionStatus, RegistryReconcileResult } from './types.mts'
 
 /**
@@ -110,6 +112,157 @@ export interface RegistryManifestRecord {
 export interface RegistryManifest {
   version: number
   records: RegistryManifestRecord[]
+  /** 仅经历过卸载的插件有此字段。显式重装也保留代次，防止离线设备带回旧卸载。 */
+  changes?: PluginChange[]
+}
+
+type PluginIdentity = Pick<RegistryManifestRecord, 'name' | 'entity'>
+interface PluginChange extends PluginIdentity {
+  revision: number
+  removed: boolean
+}
+interface RegistrySnapshot {
+  installed: PluginIdentity[]
+  removed: PluginIdentity[]
+  changes: PluginChange[]
+}
+
+function validIdentity(r: any): r is PluginIdentity {
+  return typeof r?.name === 'string' && !!r.name && typeof r.entity === 'string' &&
+    !!r.entity && !/^[.]|[\\/:]/.test(r.entity) && r.entity !== REGISTRY_MANIFEST_NAME
+}
+
+/** 同一名字只保存最后一次操作。设备时钟无需对齐，并发同代用固定次序收敛。 */
+export function mergePluginChanges(...sources: (PluginChange[] | undefined)[]): PluginChange[] {
+  const byName = new Map<string, PluginChange>()
+  for (const source of sources) {
+    if (!Array.isArray(source)) continue
+    for (const item of source) {
+      if (!validIdentity(item) || !Number.isSafeInteger(item.revision) || item.revision < 1 || typeof item.removed !== 'boolean') continue
+      const { name, entity, revision, removed } = item
+      const prev = byName.get(name)
+      if (!prev || revision > prev.revision || (revision === prev.revision &&
+        (removed !== prev.removed ? removed : entity > prev.entity))) {
+        byName.set(name, { name, entity, revision, removed })
+      }
+    }
+  }
+  return [...byName.values()].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+}
+
+function installedPlugins(records: any[], dir: string): PluginIdentity[] {
+  const result: PluginIdentity[] = []
+  for (const record of collapseRegistryDuplicates(records).next) {
+    if (!record || record.isDevelopment || !isEntityRecord(record, dir)) continue
+    const item = { name: record.name, entity: relInside(dir, record.path) }
+    if (validIdentity(item)) result.push(item)
+  }
+  return result
+}
+
+/** 仅本设备持有的安装快照，与文件基线一起按同步目录隔离。 */
+export interface RegistryRound {
+  store: DirStateStore
+  bootstrap: boolean
+  changes: PluginChange[]
+  /** 轮末再次比对，避免传输期间用户在设置里卸载的插件被原样加回。 */
+  atStart: PluginIdentity[]
+  /** 文件删除只指向宿主曾确认的实体，云端记录不能指定本地删除路径。 */
+  owned: PluginIdentity[]
+  /** 本机主动重装的插件包，旧的卸载基线不再适用。 */
+  reinstalledAsars: Set<string>
+  /** 通过删除确认和运行中预检后，回收被中止、留待下轮清理的 ASAR。 */
+  deferredAsars: Set<string>
+}
+
+function detectRemovals(previous: PluginIdentity[], records: any[], latest: Map<string, PluginChange>): PluginChange[] {
+  const current = new Set(records.map(r => r?.name))
+  const events: PluginChange[] = []
+  for (const { name, entity } of previous) {
+    const last = latest.get(name)
+    if (current.has(name) || last?.removed) continue
+    events.push({ name, entity, revision: (last?.revision ?? 0) + 1, removed: true })
+  }
+  return events
+}
+
+/** 旧版没有安装快照。Windows 卸载可能只移除登记，文件仍在时还需核对本机
+ * 上传或登记历史。只有下载记录的实体可能尚未登记，不能据此向其他设备发出卸载。 */
+function legacyInstalled(dir: string, store: DirStateStore, manifest: RegistryManifest | null): PluginIdentity[] {
+  if (!manifest || !store.loadedOk || !store.entries.size) return []
+  const uploaded = new Set<string>()
+  const adopted = new Set<string>()
+  for (const log of store.listSyncLog()) {
+    if (log.trigger === 'dry-run' || (log.status !== 'ok' && log.status !== 'partial')) continue
+    for (const name of log.registryAdopted ?? []) adopted.add(name)
+    for (const op of log.ops) {
+      if (op.op === 'upload' && op.ok !== false) uploaded.add(op.rel)
+    }
+  }
+  return manifest.records.filter(r => {
+    if (!validIdentity(r)) return false
+    const rel = (/\.asar$/i.test(r.entity) ? r.entity : r.entity + '/plugin.json').normalize('NFC')
+    return store.get(rel) && (uploaded.has(rel) || adopted.has(r.name) || !defaultExists(path.join(dir, rel)))
+  })
+}
+
+export async function prepareRegistryRound(
+  dir: string, store: DirStateStore, records: any[], self: string | null, dryRun: boolean, bootstrap: boolean
+): Promise<RegistryRound | undefined> {
+  const text = readManifestFile(dir)
+  if ((manifestVersionOnDisk(text) ?? 0) > MANIFEST_VERSION) return
+  const manifest = text == null ? null : parseManifest(text)
+  const installed = installedPlugins(records, dir)
+  const snapshot = store.meta.pluginRegistry as RegistrySnapshot | undefined
+  const previous = Array.isArray(snapshot?.installed) ? snapshot.installed.filter(validIdentity)
+    : legacyInstalled(dir, store, manifest)
+  const lastChanges = mergePluginChanges(snapshot?.changes)
+  const changes = mergePluginChanges(lastChanges, manifest?.changes)
+  const latest = new Map(changes.map(c => [c.name, c]))
+  const before = new Set(previous.map(r => r.name))
+  const events: PluginChange[] = []
+  if (store.loadedOk && !bootstrap) {
+    events.push(...detectRemovals(previous.filter(r => r.entity !== self), records, latest))
+    for (const { name, entity } of installed) {
+      const last = latest.get(name)
+      if (last?.removed && !before.has(name) && lastChanges.some(c => c.name === name && c.removed) &&
+          defaultExists(path.join(dir, entity))) {
+        events.push({ name, entity, revision: last.revision + 1, removed: false })
+      }
+    }
+  }
+  const next = mergePluginChanges(changes, events)
+  const reinstalledAsars = new Set(events.filter(e => !e.removed && /\.asar$/i.test(e.entity)).map(e => e.entity.normalize('NFC')))
+  // 在扫描前改投影，卸载记录与实体删除能在同一轮送达。冲突下载覆盖本文件时，
+  // 轮末对账仍会合并 round.changes，不能丢掉本机刚产生的操作。
+  if (events.length && !dryRun) {
+    // 同版本重装可以复用待回收的原文件。先作废卸载前的基线，避免本轮或
+    // 上传失败后的下一轮把「云端已删、本机未变」再次解释为删除本机文件。
+    for (const rel of reinstalledAsars) {
+      if (store.get(rel)) await store.deleteEntry(rel)
+    }
+    const changedNames = new Set(events.map(e => e.name))
+    const keep = (manifest?.records ?? []).filter(r => !changedNames.has(r.name))
+    const restored = buildManifest(records, dir).records.filter(r => changedNames.has(r.name))
+    const projected = [...keep, ...restored].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    writeManifestFile(dir, serializeManifest({ version: MANIFEST_VERSION, records: projected, changes: next }))
+  }
+  const removed = Array.isArray(snapshot?.removed) ? snapshot.removed.filter(validIdentity) : []
+  const atStart = installed.filter(r => r.entity !== self)
+  return { store, bootstrap, changes: next, atStart, owned: [...removed, ...previous, ...installed], reinstalledAsars, deferredAsars: new Set() }
+}
+
+/** 同步引擎更新运行中插件时会临时卸载，先撤销这些实体的卸载判定依据。
+ * 即使下载中断或宿主重启，也不能把临时缺席传播成卸载。 */
+export async function preparePluginUpdates(round: RegistryRound, entities: Set<string>): Promise<void> {
+  const { store } = round
+  const snapshot = store.meta.pluginRegistry as RegistrySnapshot | undefined
+  if (!entities.size) return
+  round.atStart = round.atStart.filter(r => !entities.has(r.entity))
+  store.meta.pluginRegistry = Array.isArray(snapshot?.installed)
+    ? { ...snapshot, installed: snapshot.installed.filter(r => !entities.has(r.entity)) }
+    : { installed: round.atStart, removed: [], changes: round.changes }
+  await store.saveMeta()
 }
 
 /**
@@ -320,7 +473,8 @@ export function parseManifest(text: string): RegistryManifest | null {
       records.push(r as RegistryManifestRecord)
     }
   }
-  return { version: MANIFEST_VERSION, records }
+  const changes = mergePluginChanges(raw.changes)
+  return { version: MANIFEST_VERSION, records, ...(changes.length ? { changes } : {}) }
 }
 
 /**
@@ -482,7 +636,7 @@ export function collapseRegistryDuplicates(records: any[]): { next: any[]; colla
 
 /**
  * 计算未安装 asar 过滤的「已安装指认」basename 集合（纯函数，services.mts
- * readActiveAsarBasenames 的判定核心）：吃两个来源的原始记录数组 —— 本机注册表
+ * readPluginList 的判定核心）：吃两个来源的原始记录数组 —— 本机注册表
  *（宿主已安装列表的权威，需高级权限；拿不到传空数组）与 manifest 投影（随目录
  * 同步、无需权限）。只收 basename 以 .asar 结尾的指认（目录实体的 basename 不是
  * asar 文件名，与按文件过滤无关），并按插件名折叠为一条 —— 与注册表写回的
@@ -533,6 +687,7 @@ export function pickActiveAsarBases(registryRecords: any[], manifestRecords: any
  * @param knownNames 已登记的插件名集合（命中即跳过）
  * @param readJsonSafe JSON 文件读取（缺省 fs.readFileSync + JSON.parse）
  * @param listEntries 顶层条目列举（缺省 fs.readdirSync withFileTypes；测试注入）
+ * @param knownEntities 已确认归属的实体，不打开档案，避免 Electron 缓存文件句柄
  * @returns 可采纳的孤儿实体列表（plugin.json 解析结果 + 实体绝对路径 / 形态；
  *          每个插件名至多一条，顺序 = 各名字首次出现序）
  */
@@ -540,7 +695,8 @@ export function scanOrphanEntities(
   pluginsDir: string,
   knownNames: ReadonlySet<string>,
   readJsonSafe: (p: string) => any = readJsonFileSafe,
-  listEntries: (p: string) => fs.Dirent[] = (p) => fs.readdirSync(p, { withFileTypes: true })
+  listEntries: (p: string) => fs.Dirent[] = (p) => diskFs.readdirSync(p, { withFileTypes: true }),
+  knownEntities?: ReadonlySet<string>
 ): Array<{ config: any; entityPath: string; asar: boolean }> {
   let entries: fs.Dirent[]
   try {
@@ -551,7 +707,7 @@ export function scanOrphanEntities(
   const bestByName = new Map<string, { config: any; entityPath: string; asar: boolean }>()
   for (const entry of entries) {
     if (!entry.name || entry.name.startsWith('.')) continue
-    if (entry.name === REGISTRY_MANIFEST_NAME) continue
+    if (entry.name === REGISTRY_MANIFEST_NAME || knownEntities?.has(entry.name)) continue
     const asar = entry.isFile() && entry.name.toLowerCase().endsWith('.asar')
     const isDir = entry.isDirectory()
     if (!asar && !isDir) continue
@@ -622,7 +778,7 @@ function readJsonFileSafe(p: string): any {
  */
 function defaultExists(p: string): boolean {
   try {
-    return fs.statSync(p) != null
+    return diskFs.statSync(p) != null
   } catch {
     return false
   }
@@ -647,6 +803,9 @@ async function readPermissionStatus(port: InternalPermissionPort): Promise<Inter
 
 /** 对账依赖：core 只经此接触世界（内部 API 端口 / 文件系统 / 备份），测试全注入 */
 export interface RegistryReconcileDeps {
+  round?: RegistryRound
+  /** 轮首未取得可信的注册表时只处理授权，等待下一轮再合并。 */
+  permissionsOnly?: boolean
   /** 内部 API 端口；null = 宿主未注入 internal 命名空间（旧宿主），整体跳过 */
   internal: InternalRegistryPort | null
   /**
@@ -732,12 +891,20 @@ export async function reconcileCore(pluginsDir: string, deps: RegistryReconcileD
       }
     }
 
+    if (deps.permissionsOnly) {
+      result.status = 'denied'
+      result.error = '本轮无法读取 ZTools 已安装插件列表'
+      lastState = { ...result, at: Date.now() }
+      return result
+    }
     // 2. 读本机注册表：未授权（宿主 PermissionDenied）或任何失败都按降级处理
     //    —— 绝不把「读不到」当成「空注册表」操作
     let local: any[]
     try {
       const got = await deps.internal.dbGet(ZTOOLS_REGISTRY_KEY)
-      local = Array.isArray(got) ? got : []
+      if (got == null && deps.round?.bootstrap) local = []
+      else if (Array.isArray(got)) local = got
+      else throw new Error('无法读取 ZTools 已安装插件列表')
     } catch (e: any) {
       result.status = 'denied'
       result.error = e && e.message ? e.message : String(e)
@@ -750,6 +917,13 @@ export async function reconcileCore(pluginsDir: string, deps: RegistryReconcileD
     const diskVersion = manifestVersionOnDisk(text ?? null)
     const foreignVersion = diskVersion != null && diskVersion > MANIFEST_VERSION
     const manifest = foreignVersion ? null : text != null ? parseManifest(text) : null
+    let changes = mergePluginChanges(deps.round?.changes, manifest?.changes)
+    if (deps.round?.store.loadedOk && !deps.round.bootstrap) {
+      const duringSync = detectRemovals(deps.round.atStart, local, new Map(changes.map(c => [c.name, c])))
+      if (duringSync.length) changes = mergePluginChanges(changes, duringSync)
+    }
+    const uninstalled = new Set(changes.filter(c => c.removed).map(c => c.name))
+    const active = manifest && { ...manifest, records: manifest.records.filter(r => !uninstalled.has(r.name)) }
 
     // 4. 合并：manifest 采纳 + 幽灵核验（上轮标记、本轮仍缺位的才移除）
     const dropNames = new Set<string>()
@@ -757,14 +931,23 @@ export async function reconcileCore(pluginsDir: string, deps: RegistryReconcileD
       if (!isEntityRecord(record, pluginsDir)) continue
       const name = typeof record.name === 'string' ? record.name : ''
       if (!name) continue
-      if (exists(record.path)) {
+      // 已获准移除但 ASAR 被占用时，按宿主的卸载语义先移除登记，保留文件基线重试。
+      // 用户暂缓或尚未确认删除时不能移除仍在使用的登记。
+      const present = exists(record.path)
+      const entity = relInside(pluginsDir, record.path)
+      if (uninstalled.has(name) && (!present || (entity && deps.round?.deferredAsars.has(entity.normalize('NFC'))) ||
+          (!/\.asar$/i.test(record.path) && !exists(path.join(record.path, 'plugin.json'))))) {
+        dropNames.add(name)
+        continue
+      }
+      if (present) {
         ghostMarks.delete(name)
         continue
       }
       if (ghostMarks.has(name)) dropNames.add(name)
       else ghostMarks.add(name)
     }
-    const merged = mergeRegistryWithManifest(local, manifest, pluginsDir, exists, dropNames)
+    const merged = mergeRegistryWithManifest(local, active, pluginsDir, exists, dropNames)
     // 4.5 同名重复折叠（存量收敛）：历史轮次的孤儿采纳可能已在注册表里留下同名
     //     多版本记录（去重修复前的污染形态，如同一插件 4 个版本各一条）；折叠后
     //     旧版本的 basename 才会退出未安装 asar 过滤的指认集合（注册表 ∪ manifest）。
@@ -778,8 +961,21 @@ export async function reconcileCore(pluginsDir: string, deps: RegistryReconcileD
 
     // 5. 孤儿采纳：实体在、注册表与 manifest 都没有的，从实体内 plugin.json 登记
     const knownNames = new Set<string>(merged.next.map((r: any) => r?.name).filter(Boolean))
+    for (const name of uninstalled) knownNames.add(name)
+    // 在途记录只能采纳清单指定的实体，不能用遗留的旧版本填空。
+    const knownEntities = new Set<string>()
+    for (const r of merged.next) {
+      const entity = r?.path && relInside(pluginsDir, r.path)
+      if (entity) knownEntities.add(entity)
+    }
+    for (const r of active?.records ?? []) {
+      knownNames.add(r.name)
+      knownEntities.add(r.entity)
+    }
+    for (const r of changes) if (r.removed) knownEntities.add(r.entity)
+    for (const r of deps.round?.owned ?? []) if (uninstalled.has(r.name)) knownEntities.add(r.entity)
     const readJsonSafe = deps.readJsonSafe || readJsonFileSafe
-    for (const orphan of scanOrphanEntities(pluginsDir, knownNames, readJsonSafe, deps.listEntries)) {
+    for (const orphan of scanOrphanEntities(pluginsDir, knownNames, readJsonSafe, deps.listEntries, knownEntities)) {
       merged.next.push(orphanEntityToRegistry(orphan))
       knownNames.add(orphan.config.name)
       merged.added.push(orphan.config.name)
@@ -810,21 +1006,17 @@ export async function reconcileCore(pluginsDir: string, deps: RegistryReconcileD
     //    指认的 asar（见 ztools-plugins.mts pickUninstalledAsarRels），他机采纳
     //    新插件的唯一依据是 manifest 里的记录 —— 而宿主自己安装 / 升级只写注册表，
     //    不经过本模块；若 manifest 只按 changed 重写，本机新装插件永远进不了
-    //    投影，他机（过滤后不再盲下载）就永远收不到该实体。故 canonical 比盘上
-    //    多出新名字即重写。刻意为「只增」：删除仍严格变化驱动 —— 差异删除
-    //    （A 删 B 留）期间两侧 canonical 互有独占记录，无条件对齐会无限对传
-    //    （文件头约束）；新增是单调的（记录要么在要么不在，双侧各自补齐即收敛），
-    //    无此风险。同名字段 / 实体路径变化（升级形态）不触发：实体同步层对已
-    //    登记名字本就不盲传（新旧行为一致），不为此放宽对写条件。
+    //    投影，他机就永远收不到该实体。卸载与重装另外按代次合并。
     if (!foreignVersion) {
-      const canonical = buildManifest(merged.next, pluginsDir, exists)
+      const canonical = buildManifest(merged.next.filter(r => !uninstalled.has(r?.name)), pluginsDir, exists)
+      if (changes.length) canonical.changes = changes
       // 新增触发判定（在途记录并入**之前**算）：盘上没有、本机投影有的名字才是
       // 「本机比盘上多」；在途记录是盘上内容的回填，不构成新增依据
       const diskNames = new Set((manifest ? manifest.records : []).map((r: any) => r?.name).filter(Boolean))
       const canonicalHasNewName = canonical.records.some((r: any) => r && r.name && !diskNames.has(r.name))
-      if (manifest) {
+      if (active) {
         const canonicalNames = new Set(canonical.records.map((r) => r.name))
-        for (const mr of manifest.records) {
+        for (const mr of active.records) {
           if (!mr.name || canonicalNames.has(mr.name)) continue
           if (exists(path.join(pluginsDir, ...mr.entity.split('/')))) continue
           canonical.records.push(mr)
@@ -832,10 +1024,35 @@ export async function reconcileCore(pluginsDir: string, deps: RegistryReconcileD
         canonical.records.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       }
       const canonicalText = serializeManifest(canonical)
-      const needsRewrite = (changed || text == null || manifest == null || canonicalHasNewName) && canonicalText !== (text ?? null)
+      const changesDiffer = JSON.stringify(changes) !== JSON.stringify(manifest?.changes ?? []) ||
+        manifest?.records.some(r => uninstalled.has(r.name))
+      const needsRewrite = (changed || text == null || manifest == null || canonicalHasNewName || changesDiffer) && canonicalText !== (text ?? null)
       if (needsRewrite) {
         deps.writeManifestText ? deps.writeManifestText(pluginsDir, canonicalText) : writeManifestFile(pluginsDir, canonicalText)
         result.wroteManifest = true
+      }
+      if (deps.round && (!deps.round.bootstrap || merged.next.length > 0)) {
+        const { store } = deps.round
+        // 被挂起、断网或失败的删除要能跨重启重试，不能退回「仅云端存在 = 新增」。
+        const pending = new Set<string>()
+        if (uninstalled.size) {
+          for (const rel of store.entries.keys()) pending.add(rel.split('/')[0])
+        }
+        const remaining = new Map<string, PluginIdentity>()
+        for (const { name, entity } of deps.round.owned) {
+          const key = entity.normalize('NFC')
+          // 目录里还有本机数据时继续排除它，避免下轮把保留下来的数据当成新文件上传。
+          if (uninstalled.has(name) && (pending.has(key) || pending.has(key + '.unpacked') ||
+              exists(path.join(pluginsDir, entity)) || exists(path.join(pluginsDir, entity + '.unpacked')))) {
+            remaining.set(entity, { name, entity })
+          }
+        }
+        const removed = [...remaining.values()]
+        const snapshot: RegistrySnapshot = { installed: installedPlugins(merged.next, pluginsDir), removed, changes }
+        if (JSON.stringify(snapshot) !== JSON.stringify(store.meta.pluginRegistry)) {
+          store.meta.pluginRegistry = snapshot
+          await store.saveMeta()
+        }
       }
     }
     result.status = changed || result.wroteManifest ? 'ok' : 'noop'
@@ -907,30 +1124,28 @@ function defaultBackup(storageRoot: string | null, records: any[]): void {
 }
 
 /**
- * 对账进行中标记与「期间又触发了一次」的挂起标记：对账含 IO 与 IPC，串行化防
- * 并发写 manifest / 注册表；挂起标记保证触发不丢（进行中的一轮结束后补跑一次）。
+ * 对账含 IO 与 IPC，串行化防并发写 manifest / 注册表。后续请求必须使用自己的
+ * 目录与本轮卸载记录，不能复用上一轮已经过时的快照。
  */
 let inFlight: Promise<RegistryReconcileResult> | null = null
-let pendingAgain = false
 
 /**
  * 生产路径的对账入口（调度器轮末 / services 手动触发共用）：deps 取默认接线
- * （内部 API 端口 + 真实 fs + pluginData 备份），整体串行化 —— 进行中重复触发
- * 只登记一次补跑。pluginsDir 缺省经 ztools-plugins.mts 的发现逻辑现取（与
+ * （内部 API 端口 + 真实 fs + pluginData 备份），整体串行化。pluginsDir 缺省经
+ * ztools-plugins.mts 的发现逻辑现取（与
  * 调度器合成的 slot 同一目录）。
  * @param pluginsDir 本机插件实体目录绝对路径（缺省自动发现）
- * @returns 对账结果；进行中重复触发时返回进行中那次的同一 Promise
+ * @returns 本次请求的对账结果
  */
-export async function reconcilePluginRegistry(pluginsDir?: string): Promise<RegistryReconcileResult> {
+export async function reconcilePluginRegistry(pluginsDir?: string, round?: RegistryRound, permissionsOnly = false): Promise<RegistryReconcileResult> {
   const dir = pluginsDir || ztoolsPluginsDir()
-  if (inFlight) {
-    pendingAgain = true
-    return inFlight
-  }
+  while (inFlight) await inFlight
   inFlight = (async (): Promise<RegistryReconcileResult> => {
     const ports = getHostPorts()
     const backupRoot = ports.storageRoot()
     return reconcileCore(dir, {
+      round,
+      permissionsOnly,
       internal: ports.internal,
       permissions: ports.permissions,
       backup: (records) => defaultBackup(backupRoot, records),
@@ -940,10 +1155,6 @@ export async function reconcilePluginRegistry(pluginsDir?: string): Promise<Regi
     return await inFlight
   } finally {
     inFlight = null
-    if (pendingAgain) {
-      pendingAgain = false
-      void reconcilePluginRegistry(dir)
-    }
   }
 }
 
@@ -956,11 +1167,10 @@ export function getRegistryReconcileState(): (RegistryReconcileResult & { at: nu
 }
 
 /**
- * 清空模块内状态（测试隔离用：ghostMarks / lastState / 挂起标记归零）。
+ * 清空模块内状态（测试隔离用：ghostMarks / lastState 归零）。
  * 不在 services 公共门面暴露。
  */
 export function __resetRegistryStateForTest(): void {
   ghostMarks.clear()
   lastState = null
-  pendingAgain = false
 }

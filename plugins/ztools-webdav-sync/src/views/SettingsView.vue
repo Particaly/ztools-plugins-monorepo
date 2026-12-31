@@ -795,7 +795,7 @@ function restoreDefaults() {
               <div class="pref-row flex items-center gap-3">
                 <div class="flex items-center gap-[3px] min-w-0">
                   <span class="text-[12px] font-medium text-ink-1">ZTools 插件同步</span>
-                  <InfoTip text="实验功能：把本机 ZTools 的插件同步到云端，换机或重装后可找回。电脑上的插件文件夹由 ZTools 自动发现，不能修改；云端按操作系统分文件夹存放（互不相通），避免不同系统的设备互相同步不兼容的插件。开启后不会立刻同步，会在下一个自动同步时间点执行" />
+                  <InfoTip text="实验功能。插件按操作系统分开同步，换机或重装后可从云端找回。在一台电脑卸载已同步的插件，也会移除云端副本和其他同步设备上的同名插件，保留其他设备的插件数据。开启后会在下一个自动同步时间点执行。" />
                 </div>
                 <span class="flex-spacer" />
                 <AppSwitch v-model="pluginSyncModel" />

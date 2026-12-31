@@ -149,7 +149,7 @@ export function roundBrief(r: SyncLogEntry): { label: string; count: number }[] 
 export function opLineText(o: SyncLogOp): string {
   if (o.op === 'upload') return `${o.added ? '新增' : '更新'}了云端文件`
   if (o.op === 'download') return `${o.added ? '新增' : '更新'}了电脑文件`
-  if (o.op === 'delete-local') return '删除了电脑文件'
+  if (o.op === 'delete-local') return o.ok === false ? (o.err || '电脑文件未删除') : '删除了电脑文件'
   if (o.op === 'delete-remote') return '删除了云端文件'
   if (o.op === 'rename-remote') return '在云端重命名（内容未重传）'
   if (o.op === 'rename-local') return '在电脑上重命名（内容未重新下载）'

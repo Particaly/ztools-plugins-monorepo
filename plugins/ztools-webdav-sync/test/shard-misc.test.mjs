@@ -1428,7 +1428,8 @@ const {
       // manifest 两侧各改一处 → 真冲突。探针若被调到即失败（故意返回 local 放大差异）
       await writeManifest(zpManifest(), ['alpha-1.0.asar', 'beta-1.0.asar'])
       await fsp.writeFile(path.join(ZP_LOCAL, 'beta-1.0.asar'), 'beta-body')
-      ZP_DB.plugins = [registryRecord('beta-1.0.asar')]
+      // 安装 beta 时保留刚登记的 alpha，否则这里还会模拟一次宿主卸载。
+      ZP_DB.plugins.push(registryRecord('beta-1.0.asar'))
       await writeManifest(remoteManifest(), ['alpha-1.0.asar', 'gamma-1.0.asar'])
       await fsp.writeFile(path.join(ROOT, 'zp', 'gamma-1.0.asar'), 'gamma-body')
       const zpS2 = await syncZp(undefined, {
