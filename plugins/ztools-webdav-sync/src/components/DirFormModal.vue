@@ -17,7 +17,7 @@ import type { DirOverrides, Prefs, SyncDir, SyncMode } from '../env.d'
  * 深度校验 / 排除规则）：未开启覆盖时各项只读展示全局当前值，开启后可单独
  * 编辑并随保存整体写入目录级覆盖（关闭覆盖 = 整体恢复跟随全局，不做逐字段回退）。
  * 插件同步虚拟行（isPluginDir）为第三形态：身份字段只读展示（自动发现 /
- * 平台隔离 / 恒双向），保存只提交目录级设置与服务器（updateDir 落 prefs）。
+ * 跨平台共享 / 恒双向），保存只提交目录级设置与服务器（updateDir 落 prefs）。
  * 所有值先暂存在本地 ref，点击主按钮才提交；关闭（取消 / 遮罩 / 右上角）即丢弃未保存修改。
  * 通过 Teleport 挂到 body：DirRow 位于 relative 列表容器内，
  * 直接渲染会让 AppModal 的 absolute 遮罩被限制在列表卡片里。
@@ -32,7 +32,7 @@ const prefs = store.state.prefs
 const isEdit = computed(() => !!props.dir)
 
 /**
- * 插件同步虚拟行的设置模式：身份字段（本地目录自动发现 / 云端按平台隔离 /
+ * 插件同步虚拟行的设置模式：身份字段（本地目录自动发现 / 云端跨平台共享 /
  * 方式恒双向）只读展示，可改的只有高级设置覆盖与（多服务器时的）使用服务器。
  * 覆盖经 updateDir 落 prefs.ztoolsPluginSyncOverrides —— 虚拟行不持久化，
  * prefs 是该记录目录级状态的唯一持久化落点。
@@ -104,9 +104,7 @@ const formServer = computed(() => store.state.servers.find((sv) => sv.id === ser
 /** 每次打开时按当前模式初始化表单：创建取全局默认，修改取目录当前生效值（覆盖 ?? 全局） */
 function initForm() {
   const o = props.dir?.overrides
-  // 插件同步记录默认「单独设置」：该记录恒有记录级排除规则（未自定义时取内置
-  // 默认的运行时数据库三件套），设置天然是记录级的 —— 打开弹窗即呈现可编辑的
-  // 当前生效值，而不是只读预览全局；用户仍可手动关掉（回「跟随全局 + 内置默认」）
+  // 插件同步记录默认显示可编辑的独立设置，可切回继承全局偏好。
   overrideOn.value = isPluginDir.value ? true : !!o && OVERRIDE_KEYS.some((k) => (o as Record<string, unknown>)[k] !== undefined)
   if (props.dir) {
     localPath.value = props.dir.localPath
@@ -121,12 +119,11 @@ function initForm() {
     serverId.value = store.state.activeServerId
   }
   // 各项展示值：有目录级覆盖取覆盖值，否则展示全局当前值（未开启覆盖时为只读预览）。
-  // 排除规则的回落值分两种：普通目录展示全局规则；插件同步记录展示内置默认
-  //（运行时数据库三件套）—— 它的生效规则 = 全局 ∪ 记录级，未自定义时记录级取默认
+  // 普通目录显示全局排除规则。插件同步记录只显示叠加到全局的规则。
   autoSync.value = (overrideOn.value ? o?.autoSync : undefined) ?? prefs.autoSync
   watchFiles.value = (overrideOn.value ? o?.watchFiles : undefined) ?? prefs.watchFiles !== false
   conflictStrategy.value = (overrideOn.value ? o?.conflictStrategy : undefined) ?? prefs.conflictStrategy
-  ignoreHidden.value = (overrideOn.value ? o?.ignoreHidden : undefined) ?? prefs.ignoreHidden
+  ignoreHidden.value = (overrideOn.value ? o?.ignoreHidden : undefined) ?? (isPluginDir.value ? false : prefs.ignoreHidden)
   intervalMin.value = (overrideOn.value ? o?.intervalMin : undefined) ?? prefs.intervalMin
   concurrency.value = (overrideOn.value ? o?.concurrency : undefined) ?? prefs.concurrency
   const rateVal = (overrideOn.value ? o?.ratePerSec : undefined) ?? store.state.server.netOpts?.ratePerSec
@@ -169,20 +166,20 @@ const remoteHint = computed(() => {
 /** 覆盖开关的说明（按目录形态分文案）：插件同步记录点出「默认单独设置」与排除规则的默认语义 */
 const overrideTip = computed(() =>
   isPluginDir.value
-    ? '插件同步默认单独设置（它恒有记录级排除规则：默认忽略 *.db 等运行时数据库文件，与全局「排除规则」叠加生效）。关闭后其余选项跟随「设置」里的全局选项，排除规则回到内置默认'
+    ? '可单独设置检查频率、冲突处理和数据文件排除规则。关闭后使用全局设置。'
     : '开启后，以下选项仅对此文件夹生效；关闭时全部跟随「设置」里的全局选项'
 )
 
 /** 排除规则说明（按目录形态分文案）：插件同步记录强调「额外规则 + 内置默认」语义 */
 const excludeTip = computed(() =>
   isPluginDir.value
-    ? '插件同步的额外排除规则，与全局「排除规则」叠加生效。默认忽略 *.db / *.db-wal / *.db-shm —— 插件运行时生成的数据库文件（如 Everything 的搜索索引）由各电脑各自维护，跨设备同步没有意义；清空即不再忽略任何文件'
+    ? '这些规则和全局排除规则共同作用于 plugins-data 和 ztools-shared。默认包含数据库文件。安装包、插件文档和附件单独同步。'
     : '每行一条通配规则（glob），匹配的文件或目录不参与同步，如 *.iso、node_modules/；内置的系统临时文件规则始终生效'
 )
 
 /** 排除规则占位（真实换行经绑定进入 placeholder 属性）：插件同步默认规则直接可见 */
 const excludePlaceholder = computed(() =>
-  isPluginDir.value ? '每行一条，如 node_modules/\n默认已忽略 *.db、*.db-wal、*.db-shm' : '每行一条，如 *.iso\nnode_modules/'
+  isPluginDir.value ? '每行一条，如 node_modules/\n默认包含数据库文件' : '每行一条，如 *.iso\nnode_modules/'
 )
 
 // ---------- 高级设置展开 / 收起的高度过渡（JS 钩子设定显式 height，兼容性优于 grid 0fr 插值） ----------
@@ -333,7 +330,7 @@ function browseRemote() {
         </template>
 
         <div class="flex flex-col gap-[14px]">
-          <!-- 插件同步虚拟行：身份字段由 ZTools 自动发现 / 按平台隔离 / 恒双向，
+          <!-- 插件同步虚拟行：身份字段由 ZTools 自动发现 / 跨平台共享 / 恒双向，
                只读展示 —— 可改的只有下方高级设置与（多服务器时的）使用服务器 -->
           <template v-if="isPluginDir">
             <div class="flex flex-col gap-[6px]">
@@ -525,7 +522,7 @@ function browseRemote() {
                   <AppSwitch v-model="deepVerify" :disabled="!overrideOn" />
                 </div>
                 <!-- 排除规则：逐行 glob；内置 OS 垃圾规则不可关闭。插件同步记录为
-                     「额外规则」语义（与全局叠加，默认忽略运行时数据库），文案与占位分形态 -->
+                     「额外规则」语义（与全局叠加），文案与占位分形态 -->
                 <div class="flex flex-col gap-[6px] pt-[4px] pb-[5px]">
                   <div class="flex items-center gap-[3px]">
                     <span class="text-[12px] font-medium text-ink-1">排除规则</span>

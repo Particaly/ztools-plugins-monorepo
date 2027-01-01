@@ -795,8 +795,11 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
 
       // —— 公平上限：a2 经 rerun（+2s watch 预订，非插队路径）入队并「饿死」后，
       //    后来的 manual 插队（a3）不得越过它 —— a2 的 rerun 轮先结束
-      const pA2a = sched.syncNow('a2') // 第一轮（快，noop）
-      await waitReal(() => stateOf('a2') && stateOf('a2').state === 'running', 5000)
+      // 用在途请求定位第二次触发时机，空轮可能在两次状态轮询之间完成。
+      await fsp.writeFile(path.join(A2, 'rerun-throttle.bin'), Buffer.alloc(256 * 1024, 3))
+      const pA2a = sched.syncNow('a2')
+      const rerunSeen = await waitForLineIn(log1, 'PUT /dav/sc8a2/rerun-throttle.bin')
+      check('SC8 rerun scheduled during active transfer', rerunSeen && stateOf('a2').state === 'running', JSON.stringify(stateOf('a2')))
       const pA2b = sched.syncNow('a2') // 运行中再触发 → rerunPending → 轮末 +2s watch 预订
       await pA2a
       const pA1big = sched.syncNow('a1') // 长轮（1MB@300ms ≈ 4.8s，占住 origin A）
@@ -1111,20 +1114,30 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
         // 收敛：移除断连与半截保留；若半截已被判为冲突挂起，落 choice 后下一轮解决
         await fsp.rm(netcut, { force: true }).catch(() => {})
         await fsp.rm(partialput, { force: true }).catch(() => {})
-        const pendingsB = await services.sync.listPendingConflicts({ id: 'd1', localPath: LP, remotePath: '/sc9b', mode: 'two-way' })
-        if (pendingsB.some((p) => p.rel === 'big.bin' && !p.choice)) {
-          await services.sync.setPendingChoice({ id: 'd1', localPath: LP, remotePath: '/sc9b', mode: 'two-way' }, 'big.bin', 'local')
+        const dirB = { id: 'd1', localPath: LP, remotePath: '/sc9b', mode: 'two-way' }
+        const resolvePartial = async () => {
+          const pending = await services.sync.listPendingConflicts(dirB)
+          if (!pending.some((p) => p.rel === 'big.bin' && !p.choice)) return false
+          return services.sync.setPendingChoice(dirB, 'big.bin', 'local')
         }
-        await clock.advance(sF.nextDueAt - clock.now() + 2000, 4000)
-        await waitReal(() => {
-          const le = [...events].reverse().find((e) => e.type === 'round-end')
-          return le && le.error == null && le.summary && le.summary.uploaded === 1
-        }, 20000)
+        const runRecovery = async () => {
+          const start = events.length
+          await clock.advance(slotSnap().nextDueAt - clock.now() + 2000, 4000)
+          await waitReal(() => events.slice(start).some(e => e.type === 'round-end'), 20000)
+          return events.slice(start).find(e => e.type === 'round-end')
+        }
+        const resolved = await resolvePartial()
+        let recovered = await runRecovery()
+        // 最后两次断线若恰好保留相同长度的前缀，ETag 不变。恢复轮才会首次挂起冲突。
+        if (!resolved && recovered?.summary?.deferredConflicts === 1 && await resolvePartial()) {
+          recovered = await runRecovery()
+        }
         const s7 = slotSnap()
         const remoteBig = await fsp.readFile(path.join(ROOT, 'sc9b', 'big.bin')).catch(() => Buffer.alloc(0))
         check(
           'SC9b post-fallback round re-uploads the interrupted file and resets to interval',
-          s7.nextDueKind === 'interval' && s7.followUp.count === 0 && remoteBig.length === big.length && remoteBig.equals(big),
+          recovered?.error == null && recovered?.summary?.uploaded === 1 &&
+            s7.nextDueKind === 'interval' && s7.followUp.count === 0 && remoteBig.length === big.length && remoteBig.equals(big),
           JSON.stringify({ kind: s7.nextDueKind, remoteLen: remoteBig.length })
         )
       } finally {
@@ -1433,12 +1446,7 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
     }
   })
 
-  // ---- SC11（快）：实验「ZTools 插件同步」目录合成 —— 自动发现 / 平台隔离远端 /
-  //      开关与行级暂停 / 同 id 手改条目滤除 ----
-  // 说明：插件目录发现走 ZTOOLS_DATA_ROOT 环境变量（与宿主 appDataPaths 同序）。
-  // 该变量是进程级的，本节设置并在 finally 恢复 —— 绝不读到真实 ~/.ztools
-  //（开发机存在装有插件的真目录，误同步会污染真实数据）。
-
+  // SC11 验证实验插件行的配置合成、调度、安装和通知。
   await section('SC11：实验 ZTools 插件同步（loadConfig 合成 + 端到端轮）', async () => {
     mountScZtools() // 幂等：fast/slow 过滤下 SC1 可能未运行
     const prevEnv = process.env.ZTOOLS_DATA_ROOT
@@ -1446,25 +1454,37 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
     const PLUGINS = path.join(ZT_ROOT, 'plugins')
     const sc11Sched = createTestSched()
     let ud11 = null
+    const data11 = path.join(ZT_ROOT, 'plugins-data')
+    const shared11 = path.join(ZT_ROOT, 'ztools-shared')
+    const previousPorts11 = services.host.getHostPorts()
+    const installed11 = new Map([['plugin-a', 'market-a'], ['demo-b', 'market-b']])
+    const notified11 = []
     try {
-      // 模拟真实插件目录形态：目录插件与 asar 插件混放
-      await fsp.mkdir(path.join(PLUGINS, 'plugin-a'), { recursive: true })
-      await fsp.writeFile(path.join(PLUGINS, 'plugin-a', 'plugin.json'), '{"name":"plugin-a"}')
-      await fsp.writeFile(path.join(PLUGINS, 'demo-b-0.1.0-ab12cd34.asar'), 'fake-asar-body')
-      // 已安装列表投影（授权闸要求指认可得，轮次才会执行——见 syncDirectory 授权闸）：
-      // manifest 本身是目录内的普通文件，参与同步（计入各轮上行数）
-      await fsp.writeFile(
-        path.join(PLUGINS, 'ztools-plugins.registry.json'),
-        JSON.stringify({ version: 1, records: [{ name: 'plugin-a', entity: 'plugin-a' }, { name: 'demo-b', entity: 'demo-b-0.1.0-ab12cd34.asar' }] })
-      )
+      for (const dir of [PLUGINS, data11, shared11]) await fsp.mkdir(dir, { recursive: true })
       process.env.ZTOOLS_DATA_ROOT = ZT_ROOT
+      services.host.setHostPorts({
+        ...previousPorts11,
+        notify: body => notified11.push(String(body)),
+        permissions: undefined,
+        syncAdapter: async ({ op, name, expected }) => {
+          if (op === 'snapshot') return { registryPresent: true, installed: [...installed11].map(([name, identity]) => ({ name, identity })),
+            platform: process.platform + '-' + process.arch, account: null, pluginData: data11, sharedData: shared11 }
+          if (op === 'documents') return []
+          if (op === 'market') return 'available'
+          if (op === 'install-market' && expected === null && !installed11.has(name)) {
+            const identity = 'market-' + name
+            installed11.set(name, identity)
+            return { success: true, identity }
+          }
+          throw new Error('Unexpected plugin sync operation ' + op)
+        },
+      })
 
-      // ① 公共 describe 入口：id 契约 + 自动发现 + 平台隔离远端
       const desc = services.ztoolsPlugins.describe()
       const platformKey = { darwin: 'mac', win32: 'windows', linux: 'linux' }[process.platform] || process.platform
       check(
-        'SC11 describe discovers plugins dir and platform-isolated remote path',
-        desc.id === 'ztools-plugins' && desc.pluginsDir === PLUGINS && desc.available === true && desc.remotePath === `/ztools-plugins/${platformKey}` && desc.platformKey === platformKey,
+        'SC11 describe discovers plugins dir and shared v2 remote path',
+        desc.id === 'ztools-plugins' && desc.pluginsDir === PLUGINS && desc.available === true && desc.remotePath === `/ztools-plugins/v2` && desc.platformKey === platformKey,
         JSON.stringify({ id: desc.id, pluginsDir: desc.pluginsDir, remotePath: desc.remotePath, available: desc.available })
       )
 
@@ -1491,7 +1511,7 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
         JSON.stringify(plug11 ? { state: plug11.state, kind: plug11.nextDueKind, dueInMin: plug11.nextDueAt == null ? null : Math.round((plug11.nextDueAt - Date.now()) / 60000) } : null)
       )
 
-      // ④ 端到端一轮：插件目录（自动发现）→ 平台隔离远端；目录插件与 asar 文件都上传
+      // ④ 市场插件只发布安装清单。
       await waitReal(() => sc11Sched.getSnapshot().leader.isLeader === true, 5000)
       // leader 上位后也无 startup 轮：真实等待窗内 slot 保持 scheduled（startup 轮
       // 不得在 tick ≤1s 内入队 → queued/running）
@@ -1502,51 +1522,38 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
         plugQuiet11 && plugQuiet11.state === 'scheduled',
         JSON.stringify(plugQuiet11 ? { state: plugQuiet11.state, kind: plugQuiet11.nextDueKind } : null)
       )
+      const uploadedMarket11 = async (remote, r) => {
+        if (!r.ok || r.summary?.uploaded !== 1 || fs.existsSync(path.join(remote, 'packages'))) return false
+        const { entries } = JSON.parse(await fsp.readFile(path.join(remote, 'installed.json'), 'utf8'))
+        return entries.length === 2 && entries.every(e => e.kind === 'market' && installed11.has(e.name))
+      }
+      const remoteBase11 = path.join(ROOT, 'ztools-plugins', 'v2')
       const r11 = await sc11Sched.syncNow('ztools-plugins')
-      const remoteBase11 = path.join(ROOT, 'ztools-plugins', platformKey)
-      check(
-        'SC11 plugin round uploads dir plugin + asar artifact + manifest to platform-isolated remote',
-        r11.ok === true && r11.summary && r11.summary.uploaded === 3 && fs.existsSync(path.join(remoteBase11, 'plugin-a', 'plugin.json')) && fs.existsSync(path.join(remoteBase11, 'demo-b-0.1.0-ab12cd34.asar')),
-        JSON.stringify(r11.ok ? r11.summary : r11.error)
-      )
+      check('SC11 only lists marketplace plugins', await uploadedMarket11(remoteBase11, r11), JSON.stringify(r11))
 
-      // ④b 云端存储位置可配置：prefs 指定父目录 → 合成项远端 = <父目录>/ztools-plugins/<平台>。
-      // remotePath 变化 → 基线随键更换 → 首轮把本机插件重新上传到新位置（旧位置不动）
+      // ④b 改选云端父目录后使用独立的基线，原位置保留。
       setSCConfig([{ id: 'ud1', localPath: ud11, remotePath: '/sc11-ud1', mode: 'two-way' }], { ztoolsPluginSync: true, autoSync: true, ztoolsPluginSyncRemoteDir: '/sc11-custom' })
       await sc11Sched.reload()
       const r11b = await sc11Sched.syncNow('ztools-plugins')
-      const remoteBase11b = path.join(ROOT, 'sc11-custom', 'ztools-plugins', platformKey)
-      check(
-        'SC11 custom cloud folder composes <chosen>/ztools-plugins/<platform> and re-uploads there',
-        r11b.ok === true && r11b.summary && r11b.summary.uploaded === 3 && fs.existsSync(path.join(remoteBase11b, 'plugin-a', 'plugin.json')) && fs.existsSync(path.join(remoteBase11b, 'demo-b-0.1.0-ab12cd34.asar')),
-        JSON.stringify(r11b.ok ? r11b.summary : r11b.error)
-      )
+      const remoteBase11b = path.join(ROOT, 'sc11-custom', 'ztools-plugins', 'v2')
+      check('SC11 chosen cloud folder gets its own manifest', await uploadedMarket11(remoteBase11b, r11b), JSON.stringify(r11b))
 
-      // ④d 记录级排除规则（types.mts PLUGIN_SYNC_DEFAULT_EXCLUDES，经合成 slot 的
-      // overrides.excludePatterns 生效）：插件运行时数据库（*.db 与 SQLite 边车
-      // *.db-wal）默认不上行；记录级自定义后默认整体让位，全局 excludePatterns 仍
-      // 叠加生效（iso 由全局挡下、log 由记录级挡下）。已排除的既有文件只「本轮
-      // 不可见」，不删除不传播（基线残留语义）
-      await fsp.writeFile(path.join(PLUGINS, 'Everything.db'), 'fake-index-body')
-      await fsp.writeFile(path.join(PLUGINS, 'Everything.db-wal'), 'fake-wal-body')
+      // ④d 插件数据库默认同步，记录级规则与全局规则同时生效。
+      await fsp.writeFile(path.join(data11, 'Everything.db'), 'fake-index-body')
+      await fsp.writeFile(path.join(data11, 'Everything.db-wal'), 'fake-wal-body')
       const r11e = await sc11Sched.syncNow('ztools-plugins')
-      check(
-        'SC11 default excludes keep runtime db files (*.db / *.db-wal) out of the plugin round',
-        r11e.ok === true && r11e.summary && r11e.summary.uploaded === 0 && !fs.existsSync(path.join(remoteBase11b, 'Everything.db')) && !fs.existsSync(path.join(remoteBase11b, 'Everything.db-wal')),
-        JSON.stringify(r11e.ok ? r11e.summary : r11e.error)
-      )
-      // 自定义记录级规则（只挡 log）+ 全局规则（挡 iso）：db / db-wal 恢复上行
-      //（自定义整体替换默认），log 与 iso 各被一套规则挡下（并集语义）
-      await fsp.writeFile(path.join(PLUGINS, 'notes.log'), 'log')
-      await fsp.writeFile(path.join(PLUGINS, 'readme.iso'), 'iso')
+      const remoteData11 = path.join(remoteBase11b, 'plugins-data')
+      check('SC11 includes plugin database files by default', r11e.ok === true && r11e.summary?.uploaded === 2 &&
+        ['Everything.db', 'Everything.db-wal'].every(file => fs.existsSync(path.join(remoteData11, file))), JSON.stringify(r11e))
+      await fsp.writeFile(path.join(data11, 'notes.log'), 'log')
+      await fsp.writeFile(path.join(data11, 'readme.iso'), 'iso')
+      await fsp.writeFile(path.join(data11, 'settings.json'), '{}')
       setSCConfig([{ id: 'ud1', localPath: ud11, remotePath: '/sc11-ud1', mode: 'two-way' }], { ztoolsPluginSync: true, autoSync: true, ztoolsPluginSyncRemoteDir: '/sc11-custom', ztoolsPluginSyncExcludePatterns: ['notes.log'], excludePatterns: ['*.iso'] })
       await sc11Sched.reload()
       const r11f = await sc11Sched.syncNow('ztools-plugins')
-      check(
-        'SC11 custom record-level rules replace the defaults while global rules still union in',
-        r11f.ok === true && r11f.summary && r11f.summary.uploaded === 2 && fs.existsSync(path.join(remoteBase11b, 'Everything.db')) && fs.existsSync(path.join(remoteBase11b, 'Everything.db-wal')) && !fs.existsSync(path.join(remoteBase11b, 'notes.log')) && !fs.existsSync(path.join(remoteBase11b, 'readme.iso')),
-        JSON.stringify(r11f.ok ? r11f.summary : r11f.error)
-      )
+      check('SC11 merges record and global exclusions', r11f.ok === true && r11f.summary?.uploaded === 1 &&
+        fs.existsSync(path.join(remoteData11, 'settings.json')) &&
+        ['notes.log', 'readme.iso'].every(file => !fs.existsSync(path.join(remoteData11, file))), JSON.stringify(r11f))
 
       // ④e 记录级设置覆盖（prefs.ztoolsPluginSyncOverrides，「同步设置」弹窗落点）：
       // intervalMin 等同步参数经合成 slot 的 overrides 生效（autoSyncOf / intervalMsOf
@@ -1564,60 +1571,20 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
         JSON.stringify(plugOv11 ? { state: plugOv11.state, kind: plugOv11.nextDueKind, dueInMin: plugOv11.nextDueAt == null ? null : Math.round((plugOv11.nextDueAt - Date.now()) / 60000) } : null)
       )
 
-      // ④c 登记产出折进当轮同步记录：注入 internal 端口桩（空注册表 + fullAccess，
-      // 通知捕获），云端放一台「他机安装」的新插件 → 拉取轮末对账孤儿采纳 → 当轮
-      // 记录带 registryAdopted、系统通知点名插件；无新增的下一轮记录不带、不再通知
-      // （对账原先挂在调度器轮末 fire-and-forget，结果被丢弃 —— 记录里体现不出来）
-      {
-        const realPorts11 = services.host.getHostPorts()
-        const notifyBodies11 = []
-        const registryWrites11 = []
-        let registryStore11 = null
-        services.host.setHostPorts({
-          ...realPorts11,
-          notify: (body) => notifyBodies11.push(String(body)),
-          permissions: { getStatus: async () => ({ fullAccess: true, granted: [], pending: [] }), request: async () => ({ success: true, status: 'granted' }) },
-          internal: {
-            dbGet: async () => registryStore11,
-            dbPut: async (_k, v) => {
-              registryStore11 = v
-              registryWrites11.push(v)
-            },
-            notifyPluginsChanged: async () => {},
-          },
-        })
-        try {
-          await fsp.mkdir(path.join(remoteBase11b, 'plugin-c'), { recursive: true })
-          await fsp.writeFile(path.join(remoteBase11b, 'plugin-c', 'plugin.json'), '{"name":"plugin-c","title":"插件C"}')
-          const remotePath11c = services.ztoolsPlugins.describe('/sc11-custom').remotePath
-          const r11c = await sc11Sched.syncNow('ztools-plugins')
-          check('SC11 registry round pulls the cloud-only plugin', r11c.ok === true && r11c.summary && r11c.summary.downloaded >= 1, JSON.stringify(r11c.ok ? r11c.summary : r11c.error))
-          const rounds11c = await services.sync.listSyncLog({ id: 'ztools-plugins', localPath: PLUGINS, remotePath: remotePath11c })
-          const withAdopt11 = rounds11c.filter((e) => e.registryAdopted && e.registryAdopted.length)
-          check(
-            'SC11 round log records which plugins were installed from cloud (registryAdopted)',
-            withAdopt11.length === 1 && withAdopt11[0].registryAdopted.includes('plugin-c'),
-            JSON.stringify(rounds11c.map((e) => ({ at: e.at, adopted: e.registryAdopted || null })))
-          )
-          check(
-            'SC11 host registry actually received the adopted records',
-            registryWrites11.length === 1 && Array.isArray(registryWrites11[0]) && registryWrites11[0].some((rec) => rec && rec.name === 'plugin-c'),
-            JSON.stringify(registryWrites11)
-          )
-          check('SC11 system notification names the installed plugin', notifyBodies11.length === 1 && notifyBodies11[0].includes('plugin-c'), JSON.stringify(notifyBodies11))
-          // 无新增的下一轮：登记无变化 → 记录不带 registryAdopted、不再发通知
-          const r11d = await sc11Sched.syncNow('ztools-plugins')
-          const rounds11d = await services.sync.listSyncLog({ id: 'ztools-plugins', localPath: PLUGINS, remotePath: remotePath11c })
-          const last11d = rounds11d[rounds11d.length - 1]
-          check(
-            'SC11 follow-up round without new plugins logs no adoption and re-notifies nothing',
-            r11d.ok === true && !(last11d && last11d.registryAdopted && last11d.registryAdopted.length) && notifyBodies11.length === 1,
-            JSON.stringify({ last: last11d ? { adopted: last11d.registryAdopted || null, at: last11d.at } : null, notifyBodies: notifyBodies11 })
-          )
-        } finally {
-          services.host.setHostPorts(null)
-        }
-      }
+      // ④c 市场安装会记入当轮记录并触发一次通知。
+      const manifest11 = path.join(remoteBase11b, 'installed.json')
+      const manifest = JSON.parse(await fsp.readFile(manifest11, 'utf8'))
+      manifest.entries.push({ name: 'plugin-c', generation: 1, kind: 'market' })
+      await fsp.writeFile(manifest11, JSON.stringify(manifest))
+      const r11c = await sc11Sched.syncNow('ztools-plugins')
+      const logDir11 = { id: 'ztools-plugins', localPath: PLUGINS, remotePath: services.ztoolsPlugins.describe('/sc11-custom').remotePath }
+      const rounds11c = await services.sync.listSyncLog(logDir11)
+      const installedRounds = rounds11c.filter(e => e.registryAdopted?.includes('plugin-c'))
+      check('SC11 installs a cloud marketplace record and logs it', r11c.ok === true && r11c.summary?.downloaded === 1 &&
+        installed11.has('plugin-c') && installedRounds.length === 1, JSON.stringify(r11c))
+      check('SC11 notifies with the installed plugin name', notified11.length === 1 && notified11[0].includes('plugin-c'), JSON.stringify(notified11))
+      const followup = await sc11Sched.syncNow('ztools-plugins')
+      check('SC11 skips already installed marketplace plugins', followup.ok === true && followup.summary?.downloaded === 0 && notified11.length === 1, JSON.stringify(followup))
 
       // ⑤ 行级暂停（ztoolsPluginSyncPaused → enabled=false）：全量手动同步不含该目录
       setSCConfig([{ id: 'ud1', localPath: ud11, remotePath: '/sc11-ud1', mode: 'two-way' }], { ztoolsPluginSync: true, ztoolsPluginSyncPaused: true })
@@ -1635,6 +1602,7 @@ const mountScZtools = () => mountFakeDbStorage(SC_DB)
       check('SC11 rogue user entry with the reserved id is dropped', sc11Sched.getSnapshot().slots.length === 0, JSON.stringify(sc11Sched.getSnapshot().slots.map((s) => s.id)))
     } finally {
       sc11Sched.cleanup()
+      services.host.setHostPorts(previousPorts11)
       if (prevEnv === undefined) delete process.env.ZTOOLS_DATA_ROOT
       else process.env.ZTOOLS_DATA_ROOT = prevEnv
       await fsp.rm(ZT_ROOT, { recursive: true, force: true }).catch(() => {})

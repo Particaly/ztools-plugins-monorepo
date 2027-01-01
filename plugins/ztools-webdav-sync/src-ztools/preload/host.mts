@@ -25,49 +25,13 @@ import type { InternalApiPermissionStatus, ZToolsApi, ZToolsInternalApi } from '
 declare const window: { ztools?: Partial<ZToolsApi> } | undefined
 
 /**
- * 内部 API 端口（ZTOOLS 注册表读写 + 列表变更通知的通道）：宿主未注入
- * internal 命名空间（旧版宿主）时为 null —— 调用方据此整体降级为纯实体同步
- * （不做注册表写入）。注意端口只承载「通道」：授权与否由宿主在每次调用时鉴权，
- * 未授权的调用会 reject，授权探测在 ztools-registry.mts 统一处理。
- */
-export interface InternalRegistryPort {
-  /** 读取 ZTOOLS/ 命名空间文档（未授权时 reject，调用方按降级处理） */
-  dbGet(key: string): Promise<any>
-  /** 覆盖写 ZTOOLS/ 命名空间文档（未授权时 reject） */
-  dbPut(key: string, value: unknown): Promise<unknown>
-  /**
-   * 通知宿主刷新插件列表与指令索引（可选能力）：宿主未提供该方法
-   * 或通知失败时 no-op —— 登记仍生效，列表延迟到宿主下一次触发或重启才刷新
-   */
-  notifyChanged(): Promise<void>
-}
-
-/**
- * 插件运行时管理端口（运行中插件查询与卸载的通道）：宿主未注入对应方法时为
- * null —— 运行中插件预检（引擎传输前询问用户是否卸载插件）据此整体降级为
- * 「不做预检」，锁定文件按既有回收站失败路径处理。与注册表端口相同：端口只
- * 承载「通道」，授权与否由宿主在每次调用时鉴权（internal:get-running-plugins /
- * internal:delete-plugin 通道，申请流程见 ztools-registry.mts 的渐进式申请）。
- */
-export interface InternalPluginManagePort {
-  /** 运行中插件的实体绝对路径列表（主窗口视图 + 分离窗口，去重）；未授权时 reject */
-  getRunning(): Promise<string[]>
-  /**
-   * 卸载一个插件（宿主侧先停止运行实例、移除注册记录，**保留插件数据**，实体
-   * 文件直接删除不经回收站）；返回宿主的执行结果。未授权时 reject。
-   */
-  uninstall(entityPath: string): Promise<{ success: boolean; error?: string }>
-}
-
-/**
  * 高级 API 权限申请端口（window.ztools 顶层能力，不走 internal 鉴权）：
  * 查询自身授权状态 + 提交授权申请。宿主支持「按通道授权 + 主动申请」体系时
- * 存在；旧宿主缺失时为 null —— 对账层退回「直接调用并按拒绝降级」的探测路径。
+ * 存在。缺少权限端口时由插件同步接口自行鉴权。
  */
 export interface InternalPermissionPort {
   /**
-   * 查询自身授权状态：{ fullAccess, granted, pending }；查询失败 reject / 返回
-   * 非对象时由调用方按「旧宿主」降级
+   * 查询自身授权状态，返回 fullAccess、granted 和 pending。
    */
   getStatus(): Promise<InternalApiPermissionStatus>
   /**
@@ -93,22 +57,12 @@ export interface HostPorts {
   config: NonNullable<ZToolsApi['dbStorage']> | null
   /** 宿主生命周期钩子（单回调槽位，由 preload 先注册持有）；null = 宿主未注入 */
   lifecycle: Pick<ZToolsApi, 'onPluginEnter' | 'onPluginOut'> | null
-  /**
-   * 内部 API 通道（window.ztools.internal 的端口化）：null = 旧宿主未注入或
-   * 方法缺失 —— 注册表对账整体跳过（ztools-registry.mts 据此降级）。与 config /
-   * lifecycle 相同的「现取不缓存」语义：宿主注入 / 移除即时生效。
-   */
-  internal: InternalRegistryPort | null
-  /**
-   * 插件运行时管理通道（window.ztools.internal 的 getRunningPlugins /
-   * deletePlugin 端口化）：null = 旧宿主未注入这两个方法 —— 运行中插件预检
-   * 整体降级。与 config / lifecycle 相同的「现取不缓存」语义：宿主注入 /
-   * 移除即时生效。
-   */
-  plugins: InternalPluginManagePort | null
+  internal?: ZToolsInternalApi
+  /** 测试用的整轮同步适配器，正式运行时使用宿主既有的分项接口。 */
+  syncAdapter?: import('./plugin-sync-host.mts').PluginSyncCall
   /**
    * 高级 API 权限申请通道（查询自身状态 + 提交申请）：null = 旧宿主缺失这两个
-   * 顶层方法 —— 对账层退回「直接调用并按拒绝降级」的探测路径。与 config /
+   * 顶层方法。与 config /
    * lifecycle 相同的「现取不缓存」语义。
    */
   permissions: InternalPermissionPort | null
@@ -166,36 +120,8 @@ function lifecycleNow(): HostPorts['lifecycle'] {
 }
 
 /**
- * 现取内部 API 通道（window.ztools.internal 端口化）：宿主未注入 / internal
- * 命名空间缺失 / dbGet 或 dbPut 不是函数一律返回 null（ztools-registry.mts
- * 据此整体降级为纯实体同步）。notifyChanged 对宿主缺失的 notifyPluginsChanged
- * 与通知失败静默吞掉 —— 通知是增强不是关键路径，绝不回滚已生效的登记。
- */
-function internalNow(): InternalRegistryPort | null {
-  try {
-    const zt = ztOrNull()
-    const it: Partial<ZToolsInternalApi> | undefined = zt ? zt.internal : undefined
-    if (!it || typeof it.dbGet !== 'function' || typeof it.dbPut !== 'function') return null
-    return {
-      dbGet: (key: string) => it.dbGet!(key),
-      dbPut: (key: string, value: unknown) => it.dbPut!(key, value),
-      notifyChanged: async () => {
-        try {
-          if (typeof it.notifyPluginsChanged === 'function') await it.notifyPluginsChanged()
-        } catch (_) {
-          /* 通知失败不回滚登记 */
-        }
-      },
-    }
-  } catch (_) {
-    return null
-  }
-}
-
-/**
  * 现取权限申请通道（window.ztools 顶层的 getInternalApiPermissions /
- * requestInternalApiPermissions 端口化）：任一方法缺失或访问异常返回 null ——
- * 对账层据此退回「直接调用 internal 并按拒绝降级」的旧宿主探测路径。
+ * requestInternalApiPermissions 端口化）：任一方法缺失或访问异常时返回 null。
  */
 function permissionsNow(): InternalPermissionPort | null {
   try {
@@ -210,28 +136,6 @@ function permissionsNow(): InternalPermissionPort | null {
     return {
       getStatus: () => zt.getInternalApiPermissions!(),
       request: (apis: string[], reason?: string) => zt.requestInternalApiPermissions!(apis, reason),
-    }
-  } catch (_) {
-    return null
-  }
-}
-
-/**
- * 现取插件运行时管理通道（window.ztools.internal 的 getRunningPlugins /
- * deletePlugin 端口化）：宿主未注入 / 任一方法缺失 / 访问异常返回 null ——
- * 引擎的运行中插件预检据此整体降级。卸载固定携带 deleteData: false（保留插件
- * 数据 —— 用户同意的是「替换 / 移除插件实体」，不含清空使用数据）。调用失败
- * 原样透传（未授权的 reject 由调用方按降级处理），绝不静默吞掉 —— 「请求了
- * 卸载但实际没执行」必须让调用方知道（预检门据此保留原任务）。
- */
-function pluginsNow(): InternalPluginManagePort | null {
-  try {
-    const zt = ztOrNull()
-    const it: Partial<ZToolsInternalApi> | undefined = zt ? zt.internal : undefined
-    if (!it || typeof it.getRunningPlugins !== 'function' || typeof it.deletePlugin !== 'function') return null
-    return {
-      getRunning: () => it.getRunningPlugins!(),
-      uninstall: (entityPath: string) => it.deletePlugin!(entityPath, { deleteData: false }),
     }
   } catch (_) {
     return null
@@ -277,8 +181,7 @@ export function defaultHostPorts(): HostPorts {
     },
     config: configNow(),
     lifecycle: lifecycleNow(),
-    internal: internalNow(),
-    plugins: pluginsNow(),
+    internal: ztOrNull()?.internal,
     permissions: permissionsNow(),
   }
 }

@@ -24,16 +24,13 @@ import * as storage from './store.mts'
 import { createScheduler, sweepSchedulerTimers } from './scheduler.mts'
 import type { SchedulerFacade } from './scheduler.mts'
 import { getHostPorts, setHostPorts, HOST_TRASH_MISSING_MESSAGE } from './host.mts'
-import { describeZtoolsPluginsSync, pickRunningPluginWriteRels, pickUninstalledAsarRels, pluginDisplayInfoFor, selfPluginEntityRel } from './ztools-plugins.mts'
-import {
-  getRegistryReconcileState, mergePluginChanges, parseManifest, pickActiveAsarBases, preparePluginUpdates, prepareRegistryRound,
-  reconcilePluginRegistry, REGISTRY_MANIFEST_NAME, ZTOOLS_REGISTRY_KEY, type RegistryRound,
-} from './ztools-registry.mts'
+import { describeZtoolsPluginsSync } from './ztools-plugins.mts'
+import { pluginDecisionStores, syncPlugins } from './plugin-sync.mts'
+import { syncStore } from './plugin-sync-common.mts'
+import { installedSyncStatus } from './plugin-sync-host.mts'
 import type {
   DavCapabilities,
   DeleteBatch,
-  PluginRunningPromptItem,
-  RegistryReconcileResult,
   SyncLogEntry,
   SyncLogOp,
   SyncMode,
@@ -81,6 +78,7 @@ import {
   resolveNetOpts,
   serverProfileFor,
   tlsAgentOptsFor,
+  networkFailure,
 } from './svc/net.mts'
 import {
   ETAG_SKIP_FULL_SCAN_MS,
@@ -473,12 +471,7 @@ async function downloadOne(cfg: EngineCfg, dir: DirCfg, rel: string, tmpDir: str
       try {
         await getHostPorts().trashItem(abs)
       } catch (e: any) {
-        // 插件同步目录：旧版本 asar 无法进回收站的最常见原因是「对应插件正在
-        // 运行」—— 文件被宿主进程占用。正常路径下传输前预检门已询问并停止插件，
-        // 此处是降级形态（预检通道不可得 / 停止未生效 / 询问后用户又打开了插件）
-        // 的兜底提示，指引一个用户可执行的动作。
-        const runningHint = dir && dir.id === ZTOOLS_PLUGINS_DIR_ID ? '（旧版本对应的插件可能正在运行，停止该插件后重试即可完成）' : ''
-        const err: any = new Error(`「${rel}」未下载：电脑上的旧版本无法移入回收站${runningHint}，已保留现有文件，下次同步重试`)
+        const err: any = new Error(`「${rel}」未下载：电脑上的旧版本无法移入回收站，已保留现有文件，下次同步重试`)
         err.detail = (e && e.message) || String(e)
         throw err
       }
@@ -610,15 +603,9 @@ async function deleteLocalOne(dir: DirCfg, rel: string, origName?: string): Prom
     if (msg === HOST_TRASH_MISSING_MESSAGE) {
       throw new Error(`无法删除电脑上的「${rel}」：当前 ZTools 版本不支持放入回收站，文件已保留`)
     }
-    // 插件同步目录：最常见的失败原因是「对应插件正在运行」—— 传输前预检门
-    // 的降级形态（预检通道不可得 / 停止未生效 / 询问后用户又打开了插件）。
-    const runningHint = dir && dir.id === ZTOOLS_PLUGINS_DIR_ID ? '（该文件对应的插件可能正在运行，停止后下次同步自动完成）' : ''
-    const err: any = new Error(`无法删除「${rel}」：未能放入回收站，文件已保留${runningHint}`)
+    const err: any = new Error(`无法删除「${rel}」：未能放入回收站，文件已保留`)
     err.detail = msg
     if (e?.code === 'EBUSY' || /\bEBUSY\b/.test(String(msg))) err.code = 'EBUSY'
-    // Windows 上已卸载的 ASAR 也可能仍被占用。宿主经 IPC 转发回收站错误时
-    // 可能只留下这句文本。只标记回收站调用本身，不能误判同步取消或 WAL 写入失败。
-    err.trashInterrupted = err.code === 'EBUSY' || (!e?.code && /(?:^|:\s*)Operation was aborted\.?$/i.test(String(msg)))
     throw err
   }
   // 防御：trashItem 成功返回但文件仍在（异常宿主实现）按失败处理，
@@ -666,20 +653,6 @@ function classifyOpFailure(e: any): 'permanent' | 'transient' | 'normal' {
   return 'normal'
 }
 
-/**
- * 判定错误是否属「网络类」（summary.failureClass 的逐条输入）。
- * 与整轮熔断的计数口径完全一致（requestWithRetry 的 noteFailure 判定）：
- * 网络层异常耗尽重试（NETWORK）、熔断快速失败（CIRCUIT_OPEN）、终态 429/423/5xx。
- * 与 classifyOpFailure 的分工：后者决定单文件失败后的处置（退避表 / 当轮重试 / 报错），
- * 本函数只回答「这条失败可否归因为服务器不可用」—— 供调度层跨轮退避的机器可读归纳，
- * 4xx 条件保护（412/REMOTE_CHANGED）与本地 IO 类不算网络类。
- */
-function networkFailure(e: any): boolean {
-  if (!e || typeof e !== 'object') return false
-  if (e.code === 'NETWORK' || e.code === 'CIRCUIT_OPEN') return true
-  const st = Number(e.status) || 0
-  return st === 429 || st === 423 || (st >= 500 && st < 600)
-}
 
 /**
  * WAL 崩溃恢复：本轮扫描完成后，核对上一轮遗留的未了结意图。
@@ -993,58 +966,10 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
   const roundStartAt = Date.now()
   let roundSummary: any = null
   let roundError: any = null
-  let registryRound: RegistryRound | undefined
-  let activeAsars: Set<string> | undefined
   try {
-    // 【实验：ZTools 插件同步】授权闸（「只同步已安装列表」的前置）：已安装列表
-    // 指认不可得（高级权限未批准 / 旧宿主 / 注册表与 manifest 双双不可读）时，
-    // 本槽位**整轮跳过** —— 没有权威列表就不做任何上传 / 下载 / 删除（宁可不
-    // 同步，绝不同步未过滤的全量）。跳过是零计数的干净成功：刻意不带 warning
-    //（成功轮的 warnings 逐轮弹 toast，授权等待期每个 interval 轮都会刷屏），
-    // 「为什么没同步」由两处承载 —— ① 行内注册表提示条（轮末对账的 pending /
-    // denied 状态，既有通道）；② 本轮末照常执行的对账本身：syncDirectory 的
-    // finally 对插件槽位非取消、非预演的轮次都会跑 reconcilePluginRegistry，
-    // 权限缺失时它自动提交 / 维持高级权限申请，批准后下一轮自动开始同步。
-    // 15s 兜底超时防宿主 IPC 病理性挂起拖死轮次（超时按列表不可得处理，安全
-    // 方向）；预演轮同样受闸 —— 预演必须如实反映「授权前什么都不传」的现实。
-    if (dir && dir.id === ZTOOLS_PLUGINS_DIR_ID) {
-      const store = await storage.openDirStore({ localPath: dir.localPath, remotePath: dir.remotePath })
-      const list = await Promise.race([readPluginList(dir.localPath, store), sleep(15000).then(() => null)])
-      if (!list) {
-        roundSummary = {
-          uploaded: 0,
-          downloaded: 0,
-          deleted: 0,
-          conflicts: 0,
-          deferredConflicts: 0,
-          adopted: 0,
-          bytesUp: 0,
-          bytesDown: 0,
-          totalFiles: 0,
-          tier: 'B',
-          warnings: [],
-          errors: [],
-          errorsDropped: 0,
-          /** 已安装列表不可得（等待高级权限授权）：本轮整体跳过，未做任何传输 */
-          permissionWait: true,
-          ...(handlers && handlers.hints && handlers.hints.dryRun === true ? { dryRun: true } : {}),
-        }
-        logNote('插件同步：已安装列表不可得（等待高级权限授权），本轮跳过；批准后自动开始')
-        return roundSummary
-      }
-      activeAsars = list.asars
-      if (list.records) {
-        registryRound = await prepareRegistryRound(dir.localPath, store, list.records, runningSelfEntityRel(dir.localPath),
-          handlers?.hints?.dryRun === true, list.bootstrap)
-        if (registryRound) {
-          const removed = new Set(registryRound.changes.filter(c => c.removed).map(c => c.name))
-          for (const { name, entity } of registryRound.owned) {
-            if (removed.has(name) && /\.asar$/i.test(entity)) activeAsars.add(entity)
-          }
-        }
-      }
-    }
-    roundSummary = await runSyncRound(cfg, dir, prefs, handlers, registryRound, activeAsars)
+    roundSummary = dir?.id === ZTOOLS_PLUGINS_DIR_ID
+      ? await syncPlugins(cfg, dir, prefs, handlers, runSyncRound)
+      : await runSyncRound(cfg, dir, prefs, handlers)
     return roundSummary
   } catch (e: any) {
     roundError = e
@@ -1084,27 +1009,9 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
     if (!(roundError && roundError.__wdsyncCrash)) {
       try {
         const cancelled = !!(roundError && (roundError.code === 'ABORTED' || (typeof handlers?.shouldAbort === 'function' && handlers.shouldAbort())))
-        // 插件注册表对账（实验功能「无感同步」的第二段）：实体与 manifest 本轮已
-        // 落盘，落盘记录**之前** await 完成 —— 登记/移除的插件名直接折进当轮同步
-        // 记录（registryAdopted / registryRemoved），用户在同步记录页能看到「本轮
-        // 从云端装了哪些插件」，无需轮后再回写。（原先挂在调度器轮末 fire-and-forget，
-        // 结果被丢弃 —— 记录里体现不出来。）门控与原位语义一致：仅虚拟行、取消轮
-        // 跳过（半截状态等下一轮）、预演轮跳过；挂起等待宿主审批（pending）与
-        // 降级（denied / unavailable / error）不产生登记，自然不折入。对账整体
-        // 串行化在 ztools-registry.mts 内部；15s 兜底超时防宿主 IPC 病理性挂起
-        // 拖死轮次收尾（超时后对账继续在后台完成，只是本轮记录不带登记信息）。
-        let registry: { adopted: string[]; removed: string[] } | null = null
-        if (dir && dir.id === ZTOOLS_PLUGINS_DIR_ID && !cancelled && !(handlers && handlers.hints && handlers.hints.dryRun === true)) {
-          try {
-            const r = await Promise.race([reconcilePluginRegistry(dir.localPath, registryRound, roundSummary?.permissionWait), sleep(15000).then(() => null)])
-            if (r && ((r.adopted && r.adopted.length > 0) || (r.removed && r.removed.length > 0))) {
-              registry = { adopted: r.adopted || [], removed: r.removed || [] }
-              notifyRegistryOutcome(registry)
-            }
-          } catch (_) {
-            /* 对账失败不阻断记录落盘：登记信息缺席优于记录缺席 */
-          }
-        }
+        const outcome = (roundSummary ?? roundError?.summary)?.registry
+        const registry = !cancelled && !handlers?.hints?.dryRun && (outcome?.adopted.length || outcome?.removed.length) ? outcome : null
+        if (registry) notifyRegistryOutcome(registry)
         const st = await storage.openDirStore({ localPath: dir && dir.localPath, remotePath: dir && dir.remotePath })
         st.appendSyncLog(buildSyncLogEntry({ handlers, at: roundStartAt, summary: roundSummary || (roundError && roundError.summary) || null, error: roundError, cancelled, registry }))
         await st.saveSyncLog().catch(() => {})
@@ -1121,15 +1028,13 @@ async function syncDirectory(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, ha
 }
 
 /**
- * 注册表登记产出的系统通知（轮末对账确有登记 / 移除时尽力发一条）：装了哪些
- * 来自云端的插件属于「用户应该知道但不会盯着看」的事，通知是主触达渠道，同步
- * 记录页是回查渠道。实现内部吞异常 —— 通知失败绝不影响轮次收尾与记录落盘。
- * @param registry 轮末对账的登记产出（adopted / removed 均为插件名清单，至少一个非空）
+ * 通知用户本轮由宿主安装和卸载的插件。通知失败不影响同步和日志。
+ * @param registry 安装和卸载的插件名清单，至少一个非空
  */
 function notifyRegistryOutcome(registry: { adopted: string[]; removed: string[] }): void {
   try {
     const parts: string[] = []
-    if (registry.adopted.length > 0) parts.push(`已从云端安装插件 ${registry.adopted.join('、')}`)
+    if (registry.adopted.length > 0) parts.push(`已同步安装插件 ${registry.adopted.join('、')}`)
     if (registry.removed.length > 0) parts.push(`已移除插件 ${registry.removed.join('、')}`)
     getHostPorts().notify(`WebDAV 同步：${parts.join('；')}`)
   } catch (_) {
@@ -1151,7 +1056,7 @@ function notifyRegistryOutcome(registry: { adopted: string[]; removed: string[] 
  * @param opts.summary 轮次摘要（成功轮为返回值；失败轮取 err.summary；缺失按零计数）
  * @param opts.error 失败轮的错误（成功轮为 null）
  * @param opts.cancelled 是否以取消语义收场（shouldAbort 仍为真 / ABORTED 错误码）
- * @param opts.registry 轮末注册表对账的登记产出（仅虚拟行、确有登记/移除时携带；
+ * @param opts.registry 宿主完成的安装和卸载（仅虚拟行、确有登记/移除时携带；
  *        null / 缺省 = 本轮无登记信息，记录不带 registryAdopted / registryRemoved）
  */
 function buildSyncLogEntry(opts: { handlers: any; at: number; summary: any; error: any; cancelled: boolean; registry?: { adopted: string[]; removed: string[] } | null }): SyncLogEntry {
@@ -1186,6 +1091,8 @@ function buildSyncLogEntry(opts: { handlers: any; at: number; summary: any; erro
   if (opts.registry && opts.registry.removed.length > 0) entry.registryRemoved = opts.registry.removed.slice(0, 50)
   if (opts.cancelled) {
     entry.status = 'cancelled'
+  } else if (summary.permissionWait) {
+    entry.status = 'permission'
   } else if (summary.yielded) {
     entry.status = 'yielded'
   } else if (opts.error) {
@@ -1400,9 +1307,7 @@ interface TransferGuards {
  *      对齐由结构保证，不存在双列表失步。
  */
 interface RoundContext {
-  registryRound?: RegistryRound
-  activeAsars?: Set<string>
-  removedEntities?: Set<string>
+  dataOptions?: { protectedRel: (rel: string) => boolean; allowMissingRoot: boolean }
   cfg: EngineCfg
   dir: DirCfg
   prefs: EnginePrefs
@@ -1995,22 +1900,6 @@ function makeRoundContext(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, handl
     // 两侧都变了；被跳过子树内的合成远端按断言应与基线一致（rChanged=false，
     // 最多产生 upload），真出现冲突 = 远端实际状态与合成断言不符
     ctx.noteEtagSkipAnomaly(it.rel, '冲突判定')
-    // 优先级 0：插件注册表投影（ztools-plugins.registry.json）的冲突自动裁决，
-    // 不询问用户。manifest 是机器生成的可再生投影（每轮由本机注册表现算重建），
-    // 「保留哪份」对用户没有决策价值；且自动轮本就没有弹窗通道（恒 defer），
-    // 不自动裁决该文件会永久卡在冲突。裁决固定 remote（云端优先）：下载方轮末
-    // 对账必然把本机独有记录重新投影回去（canonical ∪ 盘上在途记录 → 重写上传，
-    // 见 ztools-registry.mts 步骤 7），1-2 轮两侧收敛为并集；反方向 local 会让
-    // 两侧都坚持自己的版本无限对传。remote 对 foreign version（盘上 manifest
-    // 格式比本机插件认识的新）也恰好唯一正确：下载后对账冻结维护，不降级覆盖。
-    // 刻意放在「应用到全部」与固定策略（conflictStrategy='local' 等）之前 ——
-    // 用户的整批选择 / 目录级策略面向用户文件，作用到本文件会重新引入对传风险；
-    // 落地失败时下方登记的挂起记录（choice='remote'）按优先级 2 原样沿用。
-    if (ctx.dir.id === ZTOOLS_PLUGINS_DIR_ID && it.rel === REGISTRY_MANIFEST_NAME) {
-      logNote(`注册表投影冲突已自动按云端版本处理，待轮末对账合并收敛：${it.rel}`)
-      ctx.registerPendingChoice(it, 'remote')
-      return 'remote'
-    }
     // 优先级 1：本轮内存的「应用到全部」—— 本轮用户的最新意图优先于历史挂起；
     // 沿用时同样逐文件登记挂起（applyToRemaining 只作用于本轮内存，持久化按文件记）
     if (ctx.roundConflictChoice) {
@@ -2175,10 +2064,9 @@ function makeRoundContext(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, handl
  * 同步单个目录的轮次编排层：引导 → 扫描 → 规划 → 两道闸 → 执行 → 收尾。
  * 各阶段函数只经 ctx 交互，三个隐性不变量见 RoundContext 头注释。
  */
-async function runSyncRound(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, handlers: SyncHandlers, registryRound?: RegistryRound, activeAsars?: Set<string>): Promise<any> {
+async function runSyncRound(cfg: EngineCfg, dir: DirCfg, prefs: EnginePrefs, handlers: SyncHandlers, dataOptions?: RoundContext['dataOptions']): Promise<any> {
   const ctx = makeRoundContext(cfg, dir, prefs, handlers)
-  ctx.registryRound = registryRound
-  ctx.activeAsars = activeAsars
+  ctx.dataOptions = dataOptions
   await roundBootstrap(ctx)
   // 轮次体包进 try/finally：释放锁的 finally 覆盖全部退出路径 —— 正常结束 / 轮次
   // error（含 CIRCUIT_OPEN 熔断终止）/ shouldAbort 取消。未持锁（空轮 / 纯下载轮 /
@@ -2197,7 +2085,7 @@ async function roundBootstrap(ctx: RoundContext): Promise<void> {
   // 清理上一轮崩溃残留的临时文件，再进入扫描 —— 避免清理与扫描器竞态。
   // 预演轮跳过（零本地写：残留临时文件留给真实轮清理，不影响规划正确性）
   if (!ctx.dryRun) await cleanupOrphanTemps(ctx.dir.localPath)
-  ctx.realStore = await storage.openDirStore({ localPath: ctx.dir.localPath, remotePath: ctx.dir.remotePath })
+  ctx.realStore = ctx.dataOptions ? await syncStore(ctx.cfg, ctx.dir) : await storage.openDirStore({ localPath: ctx.dir.localPath, remotePath: ctx.dir.remotePath })
   // 预演轮的只读存储壳（makeDryRunStore）：写方法全部 no-op，真实存储原样不动
   // 预演壳是同形 Proxy（写方法 no-op），按同一具名类型消费
   ctx.store = ctx.dryRun ? (makeDryRunStore(ctx.realStore) as unknown as storage.DirStateStore) : ctx.realStore
@@ -2361,7 +2249,7 @@ async function roundBootstrap(ctx: RoundContext): Promise<void> {
    * 远端不可达（网络类失败）优先按网络类归因上报（调度层退避输入的既有契约），
    * 本地根问题的报错不吞掉网络故障信号。
    */
-  await checkLocalRootHealth(ctx.dir.localPath, ctx.store.entries.size)
+  if (!ctx.dataOptions?.allowMissingRoot) await checkLocalRootHealth(ctx.dir.localPath, ctx.store.entries.size)
 
 // 1.5 目录级租约锁的载体状态（锁后置）：获取动作在 roundBody 的 acquireRoundLock
   //     阶段；crashErr / lockHeld / renewTimer / lockPath 由 RoundContext 承载（提升在
@@ -2376,7 +2264,6 @@ async function roundBody(ctx: RoundContext): Promise<any> {
   await applyScanGates(ctx)
   await consumeCapabilities(ctx)
   await buildNfcViews(ctx)
-  if (ctx.registryRound) await planPluginRemovals(ctx, ctx.registryRound)
   await buildRoundPlan(ctx)
   await planRoundPassOne(ctx)
   await planRoundPassTwo(ctx)
@@ -2385,9 +2272,6 @@ async function roundBody(ctx: RoundContext): Promise<any> {
   await preflightRoundLimits(ctx)
   await acquireRoundLock(ctx)
   if (ctx.roundYielded) return ctx.summary // 让出：零传输按成功返回（planned 为信息性计数）
-  // 运行中插件预检门（拿锁之后、写前查重之前）：与冲突询问同款语义 —— 用户思考
-  // 期间持租约锁（续租维持，他机让位）；放拿锁之前会在「本轮注定让出」时白停插件
-  await gateRunningPluginWrites(ctx)
   await applyBDedupeGate(ctx)
   await runTransferPool(ctx)
   await commitBatchUploads(ctx)
@@ -2504,34 +2388,11 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
   //    在两侧扫描层统一生效（compileSyncExcludes：glob + 精确路径，含祖先目录命中）。
   //    本地扫描带节流进度回调（phase='scan' 的 filesDone 递增事件）。
   ctx.excludeMatcher = compileSyncExcludes(ctx.prefs.excludePatterns, ctx.prefs.excludeRels)
-  // 【实验：ZTools 插件同步】未安装 asar 过滤（只同步已安装列表；判定口径见
-  // ztools-plugins.mts pickUninstalledAsarRels）：ZTools 运行哪些文件由已安装
-  // 列表（注册表 ∪ manifest 指认）说了算，目录里累积的旧版本 / 未登记 asar 不
-  // 再参与同步 —— 本地不上传、云端不下载、基线残留不参与规划（规划层的
-  // excludeMatcher 跳过与用户排除同语义：「本轮不可见」≠「两侧已删」）。指认
-  // 集合取轮首注册表 / manifest 快照（见 readPluginList），而匹配器在扫描
-  // 期间就被两侧消费，因此用两段式：第一段在这里以空集包装匹配器（扫描期间恒
-  // 放行，行为与无过滤一致）；第二段在扫描完成后回填精确 rel 集合并裁剪两侧
-  // 扫描表（见下方回填点 —— 位于任何规划消费之前）。两侧同规则的安全不变量由
-  // 「同一份回填集合」保证。高级权限未授权（指认为空）时本轮不过滤，授权后
-  // 自动生效。
-  let staleAsar: Set<string> | null = null
-  if (ctx.dir.id === ZTOOLS_PLUGINS_DIR_ID) {
-    staleAsar = new Set()
-    // 自身保护（见「运行中插件预检」节）：本插件的实体正在运行且不可被停止，
-    // 同步对它的一切动作（覆盖下载 / 删除，含云端删了它触发的 delete-local）
-    // 都会失败或自毁 —— 扫描期即排除，本机文件、云端副本、基线条目均不动。
-    const selfRel = runningSelfEntityRel(ctx.dir.localPath)
-    if (selfRel) {
-      staleAsar.add(selfRel)
-      logNote(`插件同步：本插件自身（${selfRel}）正在运行，已排除同步 —— 自身的更新请走宿主安装 / 升级流程`)
-    }
+  if (ctx.dataOptions) {
     const userMatcher = ctx.excludeMatcher
-    ctx.excludeMatcher = (rel: string) => staleAsar!.has(rel) ||
-      (!!selfRel && (rel.startsWith(selfRel + '/') || rel.startsWith(selfRel + '.unpacked/'))) ||
-      (!!userMatcher && userMatcher(rel))
+    ctx.excludeMatcher = rel => ctx.dataOptions!.protectedRel(rel) || !!userMatcher?.(rel)
   }
-  const capsPromise = getSyncCapabilities(ctx.cfg, ctx.dir.remotePath)
+  const capsPromise = getSyncCapabilities(ctx.cfg, ctx.dir.remotePath, ctx.dryRun)
   // 本地脏路径快速核对：仅 watch 来源 hints、脏集非空
   // 且不超 DIRTY_SCAN_MAX、基线可信（loadedOk —— 合成依赖基线，快照损坏时必须
   // 全量实测）时启用；否则全量 walk。hints.watcherKey 是调度器注册该目录
@@ -2539,18 +2400,13 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
   const hints = ctx.handlers && ctx.handlers.hints
   const dirtyList =
     hints && hints.source === 'watch' && Array.isArray(hints.dirtyPaths) ? [...hints.dirtyPaths] : null
-  // 轮首的清单改写发生在 watcher 快照之后，快速扫描也必须核对清单本身。
-  if (dirtyList?.length && ctx.registryRound) {
-    if (!dirtyList.includes(REGISTRY_MANIFEST_NAME)) dirtyList.push(REGISTRY_MANIFEST_NAME)
-    for (const rel of ctx.registryRound.reinstalledAsars) if (!dirtyList.includes(rel)) dirtyList.push(rel)
-  }
   const useDirty = !!dirtyList && dirtyList.length > 0 && dirtyList.length <= DIRTY_SCAN_MAX && ctx.store.loadedOk
   // etagSkipUsed：本轮是否把 scan-cache 的集合 etag 表传给了远端扫描（子集合
   // etag 未变即跳过其 PROPFIND）。Promise.all 必然先等扫描
   // promise 了结，随后读取该标记是安全的。
   ctx.etagSkipUsed = false
   const [localScan, caps, remoteScan] = await Promise.all([
-    dirtyList && useDirty
+    ctx.dataOptions?.allowMissingRoot ? { files: new Map(), complete: true, errors: [] } : dirtyList && useDirty
       ? scanDirtyFast(ctx.dir.localPath, dirtyList, ctx.store, ctx.prefs.ignoreHidden, ctx.excludeMatcher, (n) =>
           // 快速核对完成后强制报告一次最终计数（与全量扫描的终态送达同契约）
           ctx.onProgress({ phase: 'scan', filesDone: n, filesTotal: 0, bytesDone: 0, bytesTotal: 0, stage: 'scan' }, true)
@@ -2596,30 +2452,6 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
   ctx.localScan = localScan
   ctx.caps = caps
   ctx.remoteScan = remoteScan
-  // 【实验：ZTools 插件同步】未安装 asar 过滤第二段（匹配器包装见上方）：判定
-  // 输入 = 两侧顶层 asar 的并集 + 轮首清单。合法空数组表示没有已安装的 asar，
-  // 此时全部过滤。裁剪只发生在扫描内存表上 —— 本机文件、
-  // 云端文件、基线条目都不删不改；云端历史遗留的旧版本只是从此不再参与同步
-  //（规划层跳过基线残留，不产生任何删除决策）。
-  if (staleAsar) {
-    const installed = ctx.activeAsars!
-    const asarRels: string[] = []
-    for (const rel of ctx.localScan.files.keys()) {
-      if (!rel.includes('/') && /\.asar$/i.test(rel)) asarRels.push(rel)
-    }
-    for (const rel of ctx.remoteScan.files.keys()) {
-      if (!rel.includes('/') && /\.asar$/i.test(rel)) asarRels.push(rel)
-    }
-    for (const rel of installed.size ? pickUninstalledAsarRels(asarRels, installed) : asarRels) staleAsar.add(rel)
-    if (staleAsar.size > 0) {
-      for (const rel of staleAsar) {
-        await maybeYield() // 数百过滤条目的裁剪循环分片让出（与既有循环同规格）
-        ctx.localScan.files.delete(rel)
-        ctx.remoteScan.files.delete(rel)
-      }
-      logNote(`插件同步：按已安装列表过滤 ${staleAsar.size} 个未安装 / 旧版本的 asar（本机与云端文件均不受影响）`)
-    }
-  }
   // 扫描形态信息字段（引擎侧观测，渲染层不依赖；见 types.mts SyncSummary.scan）：
   // local = 'dirty'（基线合成 + 脏路径核对的快速形态，仅 watch 轮）| 'full'（全量
   // walk）；dirtyPaths 为本轮 watch hints 携带的脏路径数（回落全量的轮次也保留
@@ -2678,7 +2510,7 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
         ctx.remoteScan.complete = false
         ctx.remoteScan.errors.push({ rel: '.', message: 'Depth:infinity 响应未包含任何嵌套条目，疑似服务器只返回了第一层（为避免批量误删，本轮按扫描不完整处理）' })
         // 持久降级（浅应答服务器改成逐目录形态即可正常工作）：
-        try {
+        if (!ctx.dryRun) try {
           const state = await storage.openServerState(originOf(ctx.cfg), (ctx.cfg && ctx.cfg.username) || '')
           const cached = state.getCachedCapabilities(PROBE_TTL_MS)
           if (cached && cached.depthInfinity) {
@@ -2693,78 +2525,6 @@ async function scanBothSides(ctx: RoundContext): Promise<void> {
     }
   }
 
-}
-/**
- * 授权闸、卸载判定与扫描使用同一份宿主快照。读取失败不等于用户卸载了全部插件。
- * 旧宿主没有 internal 时仍允许按已有清单过滤，但不能生成卸载操作。
- */
-async function readPluginList(pluginsDir: string, store: storage.DirStateStore) {
-  const internal = getHostPorts().internal
-  let records: any[] | null = null
-  let bootstrap = false
-  try {
-    if (internal) {
-      const got = await internal.dbGet(ZTOOLS_REGISTRY_KEY)
-      // 宿主尚未创建注册表时 dbGet 返回 null。只允许首次引导，不能据此推断卸载。
-      bootstrap = got == null && !store.meta.pluginRegistry
-      if (!Array.isArray(got) && !bootstrap) return null
-      records = bootstrap ? [] : got
-    }
-  } catch {
-    return null
-  }
-  let manifestRecords: any[] = []
-  try {
-    const m = parseManifest(fs.readFileSync(path.join(pluginsDir, REGISTRY_MANIFEST_NAME), 'utf-8'))
-    if (m) manifestRecords = m.records
-  } catch {
-    /* manifest 缺失 / 损坏：按无投影处理 */
-  }
-  const asars = pickActiveAsarBases(records ?? [], manifestRecords)
-  return records || asars.size ? { records, asars, bootstrap } : null
-}
-
-// ---------- 运行中插件预检（自保护 + 询问卸载 + 跳过） ----------
-//
-// 运行中的插件实体文件被宿主进程占用（Windows 上 asar 被映射加载、目录插件的
-// 工作文件持有句柄），同步对它们的覆盖 / 删除必然失败 —— 回收站移除报 EBUSY /
-// EPERM，文件原地保留，用户看到一串「未下载 / 无法删除」错误却无从下手；仅
-// 「停止插件」也未必释放句柄（宿主关闭视图后仍可能有残留持有者）。本节把处置
-// 前置为两道闸：
-//   1. 扫描层自身排除（scanBothSides）：本插件是同步引擎的宿主 —— 它的实体正在
-//      运行且**不可能被停止**（停止 = 杀死正在同步的自己），任何同步动作都既会
-//      失败也绝不该发生。一律排除：本机不上传、云端不下载、基线残留不参与规划
-//      （与未安装 asar 过滤同机制）。云端历史遗留的自身 asar 就地冻结，插件自身
-//      的升级走宿主安装流程，不归同步管。
-//   2. 传输前预检门（gateRunningPluginWrites）：本轮计划中「要写本地的任务」
-//     （覆盖下载 + 本地删除）命中其他运行中的插件时，经 handlers.onPluginRunning
-//     询问用户（手动轮 + 渲染层在线时弹窗；后台轮 / 超时按 skip）—— 'uninstall'
-//      走宿主卸载流程（停止实例 → 移除注册记录 → 直接删除实体文件，不经回收站，
-//      保留插件数据），磁盘核实后调整本轮任务并照常传输，云端的新版本随即下载、
-//      轮末对账重新登记 —— 卸载 → 同步 → 安装一次完成；'skip' 把命中实体的本地
-//      写任务从本轮摘除（文件原地保留，下轮再问）。预检通道不可得（旧宿主 /
-//      未授权 / 查询失败）时整体降级：不做预检直接传输，锁定文件按既有失败路径
-//      报错（错误文案已注明「对应插件可能正在运行」）。
-
-/**
- * 当前 preload 模块文件的绝对路径（CJS 自由变量；浏览器 / ESM 测试形态不存在，
- * `typeof` 探测安全）。esbuild CJS 产物中保持自由变量原样，运行时由 Node / Electron
- * 解析为 asar 虚拟路径。
- */
-declare const __filename: string | undefined
-
-/** 测试注入的模块文件覆盖（undefined = 未覆盖，读真实 `__filename`；单测专用） */
-let selfModuleFileOverride: { value: string | null } | null = null
-
-/**
- * 识别「本插件自己」的实体 rel（详见 ztools-plugins.mts selfPluginEntityRel）。
- * @param pluginsDir 插件实体目录绝对路径
- * @returns 实体名（顶层 asar 文件名 / 目录插件目录名）；无法判定（开发项目 /
- *          浏览器形态）返回 null —— 引擎不做自身排除
- */
-function runningSelfEntityRel(pluginsDir: string): string | null {
-  const file = selfModuleFileOverride ? selfModuleFileOverride.value : typeof __filename === 'string' ? __filename : null
-  return selfPluginEntityRel(pluginsDir, file)
 }
 /** 阶段 3 / 3.2 / 3.3：扫描完整性闸门（I1）→ 探测残留清理 → etag 跳过子树合成与 scan-cache 收割。 */
 async function applyScanGates(ctx: RoundContext): Promise<void> {
@@ -2814,7 +2574,7 @@ async function applyScanGates(ctx: RoundContext): Promise<void> {
     const stale = (ctx.remoteScan.probeResidue || []).filter(
       (e: any) => e.rel && e.mtimeMs > 0 && Date.now() - e.mtimeMs >= PROBE_RESIDUE_MIN_AGE_MS
     )
-    if (stale.length) {
+    if (stale.length && !ctx.dryRun) {
       const base = String(ctx.dir.remotePath).replace(/\/+$/, '')
       const settled = await Promise.allSettled(stale.map((e: any) => davRequest(ctx.cfg, 'DELETE', joinRemote(base, e.rel))))
       const failedCnt = settled.filter((r) => r.status === 'rejected' || !r.value || r.value.status >= 400).length
@@ -2964,40 +2724,6 @@ async function buildNfcViews(ctx: RoundContext): Promise<void> {
     (!ctx.store.meta.lastDeepVerifyAt || Date.now() - Number(ctx.store.meta.lastDeepVerifyAt) > Math.max(1, Number(ctx.prefs.deepVerifyDays) || 7) * 86400000)
 
 }
-/** 只在清单更新时预读卸载代次，避免离线设备先上传旧版或删掉刚重装的版本。
- * 实体仍由常规任务执行，保留回收站、删除阈值、运行中预检和 WebDAV 条件写。 */
-async function planPluginRemovals(ctx: RoundContext, round: RegistryRound): Promise<void> {
-  const remote = ctx.remoteByNfc.get(REGISTRY_MANIFEST_NAME)
-  if (remote && !remote.isDir && remoteChangedVs(remote, ctx.store.get(REGISTRY_MANIFEST_NAME))) {
-    if (remote.size > 16 * 1024 * 1024) throw new Error('云端插件清单过大，已暂停插件同步')
-    const response = await davRequest(ctx.cfg, 'GET', joinRemote(ctx.dir.remotePath, REGISTRY_MANIFEST_NAME))
-    if (response.status !== 200) throw new Error('无法读取云端插件清单，本轮暂停同步')
-    const manifest = parseManifest(response.body?.toString('utf-8') ?? '')
-    round.changes = mergePluginChanges(round.changes, manifest?.changes)
-  }
-  const removed = new Set(round.changes.filter(c => c.removed).map(c => c.name))
-  if (!removed.size) return
-  const live = new Set(round.owned.filter(r => !removed.has(r.name)).map(r => nfc(r.entity)))
-  const entities = new Set<string>()
-  for (const { name, entity } of round.owned) {
-    if (!removed.has(name) || live.has(nfc(entity))) continue
-    entities.add(nfc(entity))
-    if (/\.asar$/i.test(entity)) entities.add(nfc(entity + '.unpacked'))
-  }
-  ctx.removedEntities = entities
-  // 只有清单、尚未在本机安装过的插件也不能再下载；没有本机依据时只跳过，不删文件。
-  const skip = new Set<string>()
-  for (const { removed, entity } of round.changes) {
-    const key = nfc(entity)
-    if (!removed || entities.has(key) || live.has(key)) continue
-    skip.add(key)
-    if (/\.asar$/i.test(key)) skip.add(key + '.unpacked')
-  }
-  if (skip.size) {
-    const exclude = ctx.excludeMatcher
-    ctx.excludeMatcher = rel => skip.has(rel.split('/')[0]) || !!exclude?.(rel)
-  }
-}
 
 /** 阶段 6：计划组装（三侧 key 并集）与进度分母定格。 */
 async function buildRoundPlan(ctx: RoundContext): Promise<void> {
@@ -3015,17 +2741,7 @@ async function buildRoundPlan(ctx: RoundContext): Promise<void> {
     if (rEntry && rEntry.isDir) continue // 目录条目不参与文件决策（上传时自动建目录）
     const l = ctx.localByNfc.get(rel) || null
     const r = rEntry || null
-    // 预演时重装不会实际清除旧基线，规划仍按新安装处理。
-    const m = ctx.registryRound?.reinstalledAsars.has(rel) ? null : ctx.store.get(rel)
-    const uninstall = ctx.removedEntities?.has(rel.split('/')[0])
-    // 离线期间升级可能换了目录。宿主能确认本机安装包或目录入口 plugin.json
-    // 的归属。其余没有同步基线的目录文件视为本机数据，既不删除也不上传。
-    if (uninstall && !m && rel.includes('/')) {
-      const localEntry = l && !r && rel.endsWith('/plugin.json') &&
-        ctx.registryRound?.owned.some(({ entity }) => rel === nfc(entity) + '/plugin.json')
-      if (!localEntry) continue
-    }
-    ctx.plan.push({ rel, l, r, m, uninstall })
+    ctx.plan.push({ rel, l, r, m: ctx.store.get(rel) })
   }
   ctx.summary.totalFiles = ctx.plan.length
   ctx.planByRel = new Map(ctx.plan.map((it) => [it.rel, it]))
@@ -3273,7 +2989,7 @@ async function planRoundPassOne(ctx: RoundContext): Promise<void> {
   //（delete-* / upload / download 均不再入队，整对由一条改名任务承担）—— 因此
   // 大批量改名不会触发批量删除闸（改名不是删除）。回落条件见 computeRenamePairs 头注释。
   ctx.renamePairs = await computeRenamePairs({
-    plan: ctx.removedEntities ? ctx.plan.filter(it => !it.uninstall) : ctx.plan,
+    plan: ctx.plan,
     store: ctx.store,
     caseSkip: ctx.caseSkip,
     mode: ctx.mode,
@@ -3397,10 +3113,6 @@ async function planRoundPassTwo(ctx: RoundContext): Promise<void> {
     // 明确卸载优先于普通文件的「另一侧有更新就恢复」。两端都在时先清理云端，
     // 下轮再清理本机残留。无关文件、大小写冲突、一次性单向操作不强制删除。
     let act = forcedUpload ? 'upload' : resolvedKeep ? 'keep' : decideAction(it.rel, l, r, m, ctx.mode, { ...flags, oneshot: ctx.opHint }).act
-    if (it.uninstall) {
-      if (caseHit || ctx.opHint) continue
-      act = r ? 'delete-remote' : l ? 'delete-local' : 'clean'
-    }
 
     // 大小写冲突（4.5）：涉及的文件跳过一切传输 / 冲突 / 收敛动作；删除传播放行
     //（用户删除其一正是消除冲突的手段）；错误已在 4.5 逐组上报，此处静默跳过。
@@ -3500,12 +3212,7 @@ async function planRoundPassTwo(ctx: RoundContext): Promise<void> {
       // 明细条目）+ 上传 —— 抽样对拍时与随后真实轮的计数逐项一致。
       const pc = ctx.store.getPending(it.rel)
       const prior = pc && !pc.kind && (pc.choice === 'local' || pc.choice === 'remote' || pc.choice === 'both') ? pc.choice : null
-      // 注册表投影冲突与真实轮优先级 0 同口径：恒预判为 remote 落地，
-      // 不看挂起 / 固定策略（预演计数才与随后真实轮逐项一致）
-      const plannedChoice =
-        ctx.dir.id === ZTOOLS_PLUGINS_DIR_ID && it.rel === REGISTRY_MANIFEST_NAME
-          ? 'remote'
-          : prior || (ctx.prefs.conflictStrategy !== 'ask' ? ctx.prefs.conflictStrategy : 'ask')
+      const plannedChoice = prior || ctx.prefs.conflictStrategy
       ctx.recordSyncOp({ op: 'conflict', rel: it.rel, ...(plannedChoice !== 'ask' ? { choice: plannedChoice } : {}) })
       ctx.summary.conflicts++
       if (plannedChoice === 'local' && it.l) ctx.recordPlannedOp('upload', it.rel, it.l.size, { it })
@@ -3664,12 +3371,6 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
             // 同步记录：电脑侧删除落地成功
             ctx.recordSyncOp({ op: 'delete-local', rel: it.rel })
             ctx.localDeletedRels.add(it.rel) // 空目录清理候选（本地侧祖先目录）
-          }).catch((error: any) => {
-            if (!it.uninstall || !ctx.registryRound || !/^[^/]+\.asar$/i.test(it.rel) || !error?.trashInterrupted) throw error
-            // 已通过删除确认和运行中预检。runOp 已写 abort，保留文件和基线，
-            // 轮末仍按卸载移除登记，下轮继续尝试回收，避免同轮反复打扰。
-            ctx.registryRound.deferredAsars.add(it.rel)
-            ctx.recordSyncOp({ op: 'delete-local', rel: it.rel, ok: false, err: '插件包待清理，下次同步重试' })
           }),
         'delete-local',
         0,
@@ -3700,9 +3401,7 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
               })
             }
             await ctx.crashHook({ rel: it.rel, act: 'delete-remote' })
-            // 云端清单可能先于文件删除到达。两边都在时保留基线，直到下一轮
-            // 本机也已移除，否则目录文件会被当成从未同步过的本机数据。
-            if (!it.uninstall || !it.l) await commitDel()
+            await commitDel()
             const pd = ctx.store.getPending(it.rel)
             if (pd && pd.kind === 'delete') ctx.store.clearPending(it.rel)
             ctx.summary.deleted++
@@ -3730,7 +3429,7 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
    *    （本地删除是用户自己的动作，引擎不反向恢复），计入 deleteKept。
    */
   const consumeKeepChoice = (entry: any) => {
-    if (entry.act === 'delete-local' && entry.it.l && !entry.it.uninstall) {
+    if (entry.act === 'delete-local' && entry.it.l) {
       ctx.summary.deleteRestored++
       ctx.pushUploadTransfer(entry.it, true)
     } else {
@@ -3795,7 +3494,7 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
       // 自动恢复删除传播；delete-remote（重建窗口内本地删除）暂缓至保护解除。
       // 用户显式确认过的删除在上方已放行，不受保护拦截。
       ctx.summary.deleteRootGuard++
-      if (entry.act === 'delete-local' && it.l && !it.uninstall) ctx.pushUploadTransfer(it)
+      if (entry.act === 'delete-local' && it.l) ctx.pushUploadTransfer(it)
       continue
     }
     freshDeletes.push(entry)
@@ -3815,15 +3514,6 @@ async function applyDeleteSafetyGate(ctx: RoundContext): Promise<void> {
     ctx.store.setDeleteBatch(buildDeleteBatch(undecidedMembers, Date.now()))
   } else {
     for (const entry of freshDeletes) pushDeleteTransfer(entry)
-  }
-  // 大批量卸载需要用户先确认。暂缓上传清单，防止其他设备提前执行尚未批准的删除。
-  if (ctx.summary.deleteHeld && ctx.deletePlanItems.some(({ it, act }) =>
-    it.uninstall && act === 'delete-remote' && undecidedMembers.has(it.rel))) {
-    const index = ctx.tasks.findIndex(t => t.rel === REGISTRY_MANIFEST_NAME && t.kind === 'upload')
-    if (index >= 0) {
-      ctx.transferBytesTotal -= ctx.tasks[index].bytes
-      ctx.tasks.splice(index, 1)
-    }
   }
   // 范围决策剪枝 + 快照清理（仅扫描完整轮：扫描不完整时「零匹配 / 无未决策」
   // 不可信 —— 残缺的远端列表会把「还没看到」误判成「情形已消失」）。剪枝：
@@ -4154,206 +3844,6 @@ async function applyBDedupeGate(ctx: RoundContext): Promise<void> {
     }
   }
 
-}
-/**
- * 读取插件展示名解析所需的记录（注册表 ∪ manifest，尽力而为）：
- * 注册表（internal:db-get）在前 —— 宿主记录优先于 manifest 投影（与既有折叠
- * 裁决同偏好）；未授权 / 旧宿主 / 读取失败只丢注册表来源，manifest 随目录同步、
- * 无需权限，常态可读。仅用于运行中插件询问的展示名解析，绝不参与同步判定。
- * @param pluginsDir 插件实体目录绝对路径（manifest 所在处）
- * @returns 记录数组（可能为空 —— 展示名回落实体文件名）
- */
-async function readPluginRecordsLoose(pluginsDir: string): Promise<any[]> {
-  const records: any[] = []
-  try {
-    const internal = getHostPorts().internal
-    if (internal) {
-      const got = await internal.dbGet(ZTOOLS_REGISTRY_KEY)
-      if (Array.isArray(got)) records.push(...got)
-    }
-  } catch {
-    /* 未授权 / 旧宿主：展示名退 manifest */
-  }
-  try {
-    const m = parseManifest(fs.readFileSync(path.join(pluginsDir, REGISTRY_MANIFEST_NAME), 'utf-8'))
-    if (m) records.push(...m.records)
-  } catch {
-    /* manifest 缺失 / 损坏：展示名回落实体文件名 */
-  }
-  return records
-}
-
-/**
- * 阶段 6.9：运行中插件预检门（插件同步虚拟行专属；拿远端租约锁**之后**、写前
- * 查重之前执行 —— 与冲突询问同款语义：用户思考期间持锁续租，他机让位；放锁前
- * 会在「本轮注定让出」时白停用户的插件）。详见「运行中插件预检」节注释。
- *
- * 流程：收集本轮「要写本地」的任务（覆盖下载 + 本地删除；全新下载是新建文件、
- * 不碰运行中插件占用的句柄，无需预检）→ 查询运行中插件实体（宿主 internal
- * 通道）→ 命中判定（纯函数 pickRunningPluginWriteRels）→ 有命中时询问用户：
- *   'uninstall' —— 逐一卸载命中插件（宿主流程：先停止运行实例、移除注册记录，
- *            实体文件直接删除不经回收站，保留插件使用数据），等运行列表确认消失
- *            后按磁盘核实调整本轮任务：实体已移除时覆盖下载转全新下载（基线同步
- *            删除，下载失败也不会把云端副本当「本地已删」传播）、实体内的上传 /
- *            改名 / 冲突任务摘出、delete-local / delete-remote 留任 —— 随后的
- *            传输与轮末对账自动完成「同步新版本 → 重新登记」；实体仍存在（删除
- *            被占用等）时任务原样保留，按既有失败路径安全失败、下轮重试；
- *   'skip' —— 命中实体的本地写任务（覆盖下载 + 本地删除）摘出本轮（字节分母
- *            同步扣减），文件原地保留下轮再问。用户显式跳过时轮末带一条 warning；
- *            后台轮（无询问通道）静默跳过 —— 逐轮 warning 会在每次自动同步时刷屏。
- * 预检通道不可得（旧宿主 / 未授权 / 查询失败）时整体降级：不做预检直接传输，
- * 锁定文件按既有回收站失败路径报错（错误文案已注明「对应插件可能正在运行」）。
- * 预演轮跳过（零副作用；预演也不该把「卸载插件」算进计划）。
- * @param ctx 轮次上下文（只消费 dir / dryRun / tasks / planByRel /
- *            transferBytesTotal / pushWarning / handlers / shouldAbort / store）
- */
-async function gateRunningPluginWrites(ctx: RoundContext): Promise<void> {
-  if (!ctx.dir || ctx.dir.id !== ZTOOLS_PLUGINS_DIR_ID || ctx.dryRun || ctx.shouldAbort()) return
-  const writeRels: string[] = []
-  for (const t of ctx.tasks) {
-    if (t.kind === 'delete-local') writeRels.push(String(t.rel))
-    else if (t.kind === 'download') {
-      const it = ctx.planByRel.get(t.rel)
-      if (it && it.l) writeRels.push(String(t.rel))
-    }
-  }
-  if (writeRels.length === 0) return
-  const plugins = getHostPorts().plugins
-  if (!plugins) return
-  let running: string[] | null = null
-  try {
-    running = await plugins.getRunning()
-  } catch (e: any) {
-    logNote(`插件同步：运行中插件查询不可用（${(e && e.message) || e}），本轮跳过预检，锁定文件按既有失败路径处理`)
-    return
-  }
-  if (!Array.isArray(running) || running.length === 0) return
-  const hits = pickRunningPluginWriteRels(writeRels, running, ctx.dir.localPath)
-  if (hits.size === 0) return
-  // 自身防御性再滤：扫描层已排除自身实体，正常不会命中；宿主运行列表异常
-  // 多报（如把已停止的残留算作运行）时也绝不允许「停止自己」进入询问。
-  const selfRel = runningSelfEntityRel(ctx.dir.localPath)
-  if (selfRel) {
-    for (const [p, rel] of [...hits]) if (rel === selfRel) hits.delete(p)
-    if (hits.size === 0) return
-  }
-  // 展示信息解析（展示名 title 优先；图标来自记录的 logo，相对路径重建为本机
-  // file:// URL；无记录回落实体文件名、不带图标 —— 渲染层回落通用插件图标）
-  const records = await readPluginRecordsLoose(ctx.dir.localPath)
-  const items: PluginRunningPromptItem[] = []
-  for (const [entityPath, rel] of hits) {
-    const info = pluginDisplayInfoFor(records, rel, ctx.dir.localPath)
-    const removal = ctx.removedEntities?.has(nfc(rel))
-    items.push({ name: (info && info.name) || rel, ...(info && info.logo ? { logo: info.logo } : {}), rel, entityPath, ...(removal ? { removal } : {}) })
-  }
-  // 询问（调度器只对手动轮 + 渲染层在线转发；后台轮 / 超时 / 抛错一律 skip）
-  const ask = ctx.handlers && ctx.handlers.onPluginRunning
-  let choice: 'uninstall' | 'skip' = 'skip'
-  let asked = false
-  if (typeof ask === 'function') {
-    asked = true
-    try {
-      choice = (await ask({ items })) === 'uninstall' ? 'uninstall' : 'skip'
-    } catch (e: any) {
-      logNote(`插件同步：运行中插件询问失败（${(e && e.message) || e}），按跳过处理`)
-    }
-  }
-  if (choice !== 'uninstall') {
-    // skip：命中实体的本地写任务整体摘出本轮（字节分母同步扣减，与写前查重的剔除同款）。
-    // 只摘本地写（覆盖下载 + 本地删除）—— 上传 / 冲突 / 改名在插件运行期间本就可行，
-    // 无需用户牺牲更新来陪跳。
-    const hitRels = new Set<string>()
-    for (const rel of writeRels) {
-      for (const entityRel of hits.values()) {
-        if (rel === entityRel || rel.startsWith(entityRel + '/')) {
-          hitRels.add(rel)
-          break
-        }
-      }
-    }
-    for (const rel of hitRels) {
-      const i = ctx.tasks.findIndex((t) => String(t.rel) === rel)
-      if (i < 0) continue
-      ctx.transferBytesTotal -= ctx.tasks[i].bytes || 0
-      ctx.tasks.splice(i, 1)
-    }
-    const names = items.map((x) => x.name)
-    if (asked) {
-      ctx.pushWarning(`已跳过 ${hitRels.size} 个属于运行中插件的文件（${names.slice(0, 3).join('、')}${names.length > 3 ? ' 等' : ''}）：下次同步会再次询问`)
-    } else {
-      logNote(`插件同步：${hitRels.size} 个属于运行中插件的文件本轮跳过（${names.slice(0, 3).join('、')}${names.length > 3 ? ' 等' : ''}）；手动同步时会询问是否卸载`)
-    }
-    return
-  }
-  // uninstall：走宿主卸载流程 —— 先停止运行实例、移除注册记录，实体文件**直接
-  // 删除（不经回收站）**，deleteData:false 保留插件使用数据；云端若有新版本，
-  // 本轮随后的传输与轮末对账会自动带入并重新登记（卸载 → 同步 → 安装一次完成）。
-  if (ctx.registryRound) {
-    await preparePluginUpdates(ctx.registryRound, new Set(items.filter(it => !it.removal).map(it => it.rel)))
-  }
-  for (const p of hits.keys()) {
-    try {
-      const r = await plugins.uninstall(p)
-      if (!r || r.success !== true) logNote(`插件同步：卸载未生效（${(r && r.error) || '宿主返回失败'}）：${p}`)
-    } catch (e: any) {
-      logNote(`插件同步：卸载失败（${(e && e.message) || e}）：${p}`)
-    }
-  }
-  // 等运行列表确认消失（句柄释放的代理信号）+ 静置尾差。超时不阻断 —— 是否真的
-  // 移除以紧随其后的磁盘核实为准。
-  const targets = [...hits.keys()]
-  const deadline = Date.now() + 5000
-  for (;;) {
-    let stillThere = false
-    try {
-      const list = await plugins.getRunning()
-      stillThere = Array.isArray(list) && targets.some((p) => list.includes(p))
-    } catch {
-      break // 查询通道失效：不再等待，交磁盘核实裁决
-    }
-    if (!stillThere) break
-    if (Date.now() >= deadline) break
-    await sleep(250)
-  }
-  await sleep(300)
-  // 磁盘核实 + 任务适配。宿主卸载对「实体删除失败」只记日志（仍返回 success），
-  // 能否按「实体已移除」调整任务以磁盘为准：
-  //   已移除 —— 覆盖下载转全新下载（执行期守卫读计划项，置 it.l = null 即不再
-  //            期待旧文件；同步删基线，即使本轮下载失败，下轮也按全新文件重下，
-  //            绝不会把云端副本当「本地已删」传播删除）；实体内的上传 / 改名 /
-  //            冲突任务摘出（源文件已消失，下轮按删除传播自然收敛）；delete-local
-  //            留任（实体已不在，执行即达成目标状态）；delete-remote 留任（云端
-  //            清理语义不变）。
-  //   仍存在 —— 任务原样保留：原守卫与回收站路径安全失败（错误文案已注明插件
-  //            可能正在运行），下轮重试；残留文件此时已无进程持有，回收站通常
-  //            可直接成功。
-  for (const entityRel of new Set(hits.values())) {
-    const abs = path.join(ctx.dir.localPath, ...entityRel.split('/'))
-    if (await statOrNull(abs)) {
-      logNote(`插件同步：卸载后实体仍存在（删除可能被占用），本轮相关任务原样保留，下轮重试：${entityRel}`)
-      continue
-    }
-    for (const t of [...ctx.tasks]) {
-      const rel = String(t.rel)
-      if (!(rel === entityRel || rel.startsWith(entityRel + '/'))) continue
-      if (t.kind === 'download') {
-        const it = ctx.planByRel.get(rel)
-        if (it && it.l) {
-          it.l = null
-          await ctx.store.deleteEntry(rel).catch(() => {})
-        }
-        continue
-      }
-      if (t.kind === 'upload' || t.kind === 'rename-local' || t.kind === 'rename-remote' || t.kind === 'conflict') {
-        const i = ctx.tasks.indexOf(t)
-        if (i >= 0) {
-          ctx.transferBytesTotal -= t.bytes || 0
-          ctx.tasks.splice(i, 1)
-        }
-      }
-      // delete-local / delete-remote：留任
-    }
-  }
 }
 
 /** 阶段 7：并发池执行 + 瞬时失败当轮重试。 */
@@ -4720,6 +4210,35 @@ function syncFail(message: string, opts: any = {}): any {
 
 // ---------- 导出 ----------
 
+/** 虚拟行的文件和文档各有独立基线，普通目录保持原有存储路径。 */
+async function decisionStores(dir: DirCfg, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
+  return dir.id === ZTOOLS_PLUGINS_DIR_ID ? pluginDecisionStores(dir, connection) : [
+    { prefix: '', store: await storage.openDirStore({ localPath: dir.localPath, remotePath: dir.remotePath }) },
+  ]
+}
+
+function decisionPath(prefix: string, rel: string): string {
+  return prefix ? rel ? prefix + '/' + rel : prefix : rel
+}
+
+async function decisionTarget(dir: DirCfg, rel: string, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
+  for (const { prefix, store } of await decisionStores(dir, connection)) {
+    if (!prefix || rel.startsWith(prefix + '/')) return { store, rel: prefix ? rel.slice(prefix.length + 1) : rel }
+  }
+  return null
+}
+
+function deleteBatchOf(st: storage.DirStateStore) {
+  let batch = st.getDeleteBatch()
+  if (!batch) {
+    const items = st.listPending().filter(p => p.kind === 'delete' && !p.choice)
+    if (!items.length) return null
+    batch = buildDeleteBatch(new Map(items.map(p => [p.rel, p.local?.size ?? 0])), Date.now())
+  }
+  const scopes = st.listDeleteScopes()
+  return { ...batch, scopes, undecided: computeUndecidedFiles(batch, scopes) }
+}
+
 const services = {
   platform: process.platform,
   /** 调度器门面（文件尾部挂载实例；渲染层经 services.scheduler 订阅与请求） */
@@ -4896,9 +4415,10 @@ const services = {
      *          不存在 = 已询问但未解决（待统一处理）；kind='delete' 为批量删除确认类
      *          挂起（choice ∈ delete/keep），缺省为冲突类（choice ∈ local/remote/both）
      */
-    async listPendingConflicts(d: any) {
-      const st = await storage.openDirStore({ localPath: d.localPath, remotePath: d.remotePath })
-      return st.listPending()
+    async listPendingConflicts(d: DirCfg, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
+      return (await decisionStores(d, connection)).flatMap(({ prefix, store }) =>
+        store.listPending().map(p => ({ ...p, rel: decisionPath(prefix, p.rel) })))
+        .sort((a, b) => Number(b.kind === 'root-lost') - Number(a.kind === 'root-lost') || a.createdAt - b.createdAt)
     },
     /**
      * 清除某目录单个文件的冲突挂起记录（UI「忽略此挂起」入口：清除后该文件再冲突时
@@ -4906,8 +4426,11 @@ const services = {
      * kind='ignore' 记录（「最近处理记录」可回看为什么不再询问）。
      * @returns 是否确实移除了条目
      */
-    async clearPendingConflict(d: any, rel: any) {
-      const st = await storage.openDirStore({ localPath: d.localPath, remotePath: d.remotePath })
+    async clearPendingConflict(d: DirCfg, rel: string, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
+      const target = await decisionTarget(d, rel, connection)
+      if (!target) return false
+      const st = target.store
+      rel = target.rel
       const prev = st.getPending(rel)
       const removed = st.clearPending(rel)
       if (removed) {
@@ -4927,8 +4450,11 @@ const services = {
      * 'remove-local'（移除本地已同步内容，跟随云端删除）。
      * @returns 是否成功（挂起记录不存在 → false，不新建 —— 只对已登记的条目生效）
      */
-    async setPendingChoice(d: any, rel: any, choice: any) {
-      const st = await storage.openDirStore({ localPath: d.localPath, remotePath: d.remotePath })
+    async setPendingChoice(d: DirCfg, rel: string, choice: any, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
+      const target = await decisionTarget(d, rel, connection)
+      if (!target) return false
+      const st = target.store
+      rel = target.rel
       const prev = st.getPending(rel)
       if (!prev) return false
       const isDeleteKind = prev.kind === 'delete'
@@ -4969,9 +4495,10 @@ const services = {
      *          kind ∈ 'conflict' | 'delete' | 'root-lost' | 'ignore'，choice 为用户的
      *          选择值（忽略类恒为 'ignore'），affected 仅 root-lost 类携带
      */
-    async listDecisionLog(d: any) {
-      const st = await storage.openDirStore({ localPath: d.localPath, remotePath: d.remotePath })
-      return st.listDecisionLog()
+    async listDecisionLog(d: DirCfg, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
+      return (await decisionStores(d, connection)).flatMap(({ prefix, store }) =>
+        store.listDecisionLog().map(entry => ({ ...entry, rel: decisionPath(prefix, entry.rel) })))
+        .sort((a, b) => b.at - a.at)
     },
     /**
      * 列出某目录的同步记录（UI「同步记录」页数据源）。
@@ -4994,16 +4521,21 @@ const services = {
      * @param d 目录配置（格式同 syncDirectory 的 dir 参数）
      * @returns DeleteBatchView | null（无快照且无未决策删除记录）
      */
-    async listDeleteBatch(d: any) {
-      const st = await storage.openDirStore({ localPath: d.localPath, remotePath: d.remotePath })
-      let batch = st.getDeleteBatch()
-      if (!batch) {
-        const items = st.listPending().filter((p: any) => p.kind === 'delete' && !p.choice)
-        if (!items.length) return null
-        batch = buildDeleteBatch(new Map(items.map((p: any) => [p.rel, p.local ? p.local.size : 0])), Date.now())
+    async listDeleteBatch(d: DirCfg, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
+      const combined = { at: 0, total: 0, bytes: 0, undecided: 0, nodes: [] as DeleteBatch['nodes'], scopes: [] as ReturnType<storage.DirStateStore['listDeleteScopes']> }
+      for (const { prefix, store } of await decisionStores(d, connection)) {
+        const batch = deleteBatchOf(store)
+        if (!batch) continue
+        if (!prefix) return batch
+        combined.at = Math.max(combined.at, batch.at)
+        combined.total += batch.total
+        combined.bytes += batch.bytes
+        combined.undecided += batch.undecided
+        combined.nodes.push({ rel: prefix, isDir: true, files: batch.total, bytes: batch.bytes },
+          ...batch.nodes.map(node => ({ ...node, rel: decisionPath(prefix, node.rel) })))
+        combined.scopes.push(...batch.scopes.map(scope => ({ ...scope, prefix: decisionPath(prefix, scope.prefix) })))
       }
-      const scopes = st.listDeleteScopes()
-      return { ...batch, scopes, undecided: computeUndecidedFiles(batch, scopes) }
+      return combined.total ? combined : null
     },
     /**
      * 落一条删除范围决策（UI 目录树节点 / 底部「全部」按钮的入口）：在 prefix
@@ -5020,8 +4552,7 @@ const services = {
      *          删除候选文件数（按当前快照口径；无快照时按未决策记录数），stamped =
      *          同步回写 choice 的既有逐文件记录数
      */
-    async setDeleteScope(d: any, rel: any, choice: any) {
-      const st = await storage.openDirStore({ localPath: d.localPath, remotePath: d.remotePath })
+    async setDeleteScope(d: DirCfg, rel: any, choice: 'delete' | 'keep', connection?: Pick<EngineCfg, 'serverUrl' | 'username'>) {
       if (choice !== 'delete' && choice !== 'keep') {
         throw new Error(`无效的删除范围选择：${choice}（仅支持 delete = 确认删除 / keep = 保留不删）`)
       }
@@ -5029,23 +4560,31 @@ const services = {
       if (raw === '.' || raw === '/') {
         throw new Error('「.」是云端文件夹丢失决策的保留路径，整个同步目录请用空范围表示')
       }
-      const prefix = nfc(raw)
-      const batch = st.getDeleteBatch()
-      // 代际 = 决策时的快照 at（无快照的扁平决策为 0）：盖章回写限定同代，跨代新
-      // 批次的决策不翻案旧代已盖章的逐文件记录（「全部」只作用于当前树的未决策项）
-      const gen = batch ? batch.at : 0
-      // 覆盖数 = 本次决策真正新覆盖的未决策文件数（决策前后的引擎口径差，天然
-      // 扣除已被其他 scope 覆盖的部分）；无快照时退回未决策记录数
-      const scopesBefore = st.listDeleteScopes()
-      const covered = batch
-        ? computeUndecidedFiles(batch, scopesBefore) - computeUndecidedFiles(batch, [...scopesBefore, { prefix, choice, at: 0, gen }])
-        : st.listPending().filter((p: any) => p.kind === 'delete' && !p.choice && scopeHitsRel(prefix, p.rel)).length
-      st.setDeleteScope(prefix, choice, gen)
-      const stamped = st.stampDeleteScopeChoices(prefix, choice, gen)
-      st.appendDecision({ at: Date.now(), rel: prefix || '.', kind: 'delete', choice, affected: covered > 0 ? covered : undefined })
-      await st.saveDecisionLog().catch(() => {})
-      if (st.pendingsDirty) await st.savePendings().catch(() => {})
-      return { ok: true, covered, stamped }
+      const requested = nfc(raw)
+      const total = { ok: false, covered: 0, stamped: 0 }
+      for (const { prefix: section, store: st } of await decisionStores(d, connection)) {
+        if (section && requested && requested !== section && !requested.startsWith(section + '/')) continue
+        const prefix = section ? requested.slice(section.length + 1) : requested
+        const batch = st.getDeleteBatch()
+        // 代际 = 决策时的快照 at（无快照的扁平决策为 0）：盖章回写限定同代，跨代新
+        // 批次的决策不翻案旧代已盖章的逐文件记录（「全部」只作用于当前树的未决策项）
+        const gen = batch ? batch.at : 0
+        // 覆盖数 = 本次决策真正新覆盖的未决策文件数（决策前后的引擎口径差，天然
+        // 扣除已被其他 scope 覆盖的部分）；无快照时退回未决策记录数
+        const scopesBefore = st.listDeleteScopes()
+        const covered = batch
+          ? computeUndecidedFiles(batch, scopesBefore) - computeUndecidedFiles(batch, [...scopesBefore, { prefix, choice, at: 0, gen }])
+          : st.listPending().filter((p: any) => p.kind === 'delete' && !p.choice && scopeHitsRel(prefix, p.rel)).length
+        st.setDeleteScope(prefix, choice, gen)
+        const stamped = st.stampDeleteScopeChoices(prefix, choice, gen)
+        st.appendDecision({ at: Date.now(), rel: prefix || '.', kind: 'delete', choice, affected: covered > 0 ? covered : undefined })
+        await st.saveDecisionLog().catch(() => {})
+        if (st.pendingsDirty) await st.savePendings().catch(() => {})
+        total.covered += covered
+        total.stamped += stamped
+        total.ok = true
+      }
+      return total
     },
     /**
      * 校验一份新的同步目录配置与既有目录是否嵌套 / 重叠（保存时调用）。
@@ -5072,17 +4611,6 @@ const services = {
       uploadOne,
       downloadOne,
       deleteLocalOne,
-      /** 运行中插件预检门（插件同步虚拟行；单测注入 fake ctx 与宿主端口直检） */
-      gateRunningPluginWrites,
-      /** 自身实体识别直检（真实形态读运行时 `__filename`；测试经 setSelfModuleFileForTest 注入） */
-      runningSelfEntityRel,
-      /**
-       * 测试专用：注入 / 清除「当前模块文件」覆盖（null = 显式无模块文件；
-       * undefined = 恢复读真实 `__filename`）。
-       */
-      setSelfModuleFileForTest: (v?: string | null) => {
-        selfModuleFileOverride = v === undefined ? null : { value: v }
-      },
       fpMatch,
       cleanupOrphanTemps,
       isSyncTempName,
@@ -5249,19 +4777,7 @@ const services = {
    */
   ztoolsPlugins: {
     describe: (remoteBase?: string): ZtoolsPluginsSyncDesc => describeZtoolsPluginsSync(remoteBase),
-    /**
-     * 插件注册表对账的最近状态（实验功能「无感同步」第二段的观测口）：渲染层
-     * 虚拟行据此提示降级形态（未授权 / 旧宿主）。null = 本会话尚未对账过。
-     * 状态在 preload 侧模块内维护，进程重启归零、下一轮 round-end 重建。
-     */
-    registryState: (): (RegistryReconcileResult & { at: number }) | null => getRegistryReconcileState(),
-    /**
-     * 手动触发一次注册表对账（渲染层 / 测试入口；调度器轮末对账走同一实现，
-     * 模块内串行化）：把 manifest 合并进宿主注册表 / 重写导出。未授权时返回
-     * denied 结果，不做任何写入。
-     * @returns 对账结果（status / adopted / removed / wroteManifest / error）
-     */
-    reconcileRegistry: (): Promise<RegistryReconcileResult> => reconcilePluginRegistry(),
+    registryState: installedSyncStatus,
   },
   /**
    * 插件退出时清理监听与自建网络资源（keep-alive 连接池 / 限速器）。

@@ -29,7 +29,7 @@ const SRC = path.join(HERE, '..', '..', 'src', 'composables')
 const PRELOAD = path.join(HERE, '..', '..', 'src-ztools', 'preload')
 
 // ---- 导入前装好 window.services 桩（refreshPluginSyncRow / registryState 的数据源）----
-const DESC = { id: 'ztools-plugins', pluginsDir: 'C:/zt/plugins', remotePath: '/ztools-plugins/windows', platformKey: 'windows', available: true }
+const DESC = { id: 'ztools-plugins', pluginsDir: 'C:/zt/plugins', remotePath: '/ztools-plugins/v2', platformKey: 'windows', available: true }
 globalThis.window = {
   services: {
     ztoolsPlugins: {
@@ -44,7 +44,7 @@ const dirs = await import(pathToFileURL(path.join(SRC, 'store-dirs.ts')).href)
 const types = await import(pathToFileURL(path.join(PRELOAD, 'types.mts')).href)
 
 const PID = types.ZTOOLS_PLUGINS_DIR_ID
-const TRIO = types.PLUGIN_SYNC_DEFAULT_EXCLUDES
+const DEFAULT_EXCLUDES = types.PLUGIN_SYNC_DEFAULT_EXCLUDES
 
 test('插件同步虚拟行设置路由（PR1–PR8，强顺序链）', () => {
   const { state } = core
@@ -68,20 +68,20 @@ test('插件同步虚拟行设置路由（PR1–PR8，强顺序链）', () => {
     JSON.stringify({ prefs: state.prefs.ztoolsPluginSyncOverrides, row: row1.overrides ?? null })
   )
 
-  // PR3 dirSyncPrefs 组装（未自定义排除规则）：全局规则空 → 只含内置默认三件套；
+  // PR3 dirSyncPrefs 组装（未自定义排除规则）：全局规则空 → 默认不排除数据库；
   // 未覆盖项回落全局（concurrency 4）。intervalMin 是调度层参数（不走
   // resolveDirPrefs），经 dirIntervalMin 读覆盖值
   const p3 = dirs.dirSyncPrefs(row1)
   check(
-    'PR3 dirSyncPrefs unions global (empty) with the runtime-db default trio',
-    JSON.stringify(p3.excludePatterns) === JSON.stringify(TRIO) && dirs.dirIntervalMin(row1) === 30 && p3.concurrency === 4,
+    'PR3 dirSyncPrefs unions global (empty) with no extra defaults',
+    JSON.stringify(p3.excludePatterns) === JSON.stringify([]) && p3.ignoreHidden === false && dirs.dirIntervalMin(row1) === 30 && p3.concurrency === 4,
     JSON.stringify({ excludePatterns: p3.excludePatterns, intervalMin: dirs.dirIntervalMin(row1), concurrency: p3.concurrency })
   )
 
   // PR4 全局规则参与并集且在前（保序去重）
   state.prefs.excludePatterns = ['*.iso']
   const p4 = dirs.dirSyncPrefs(row1)
-  check('PR4 global rules come first in the union', JSON.stringify(p4.excludePatterns) === JSON.stringify(['*.iso', ...TRIO]), JSON.stringify(p4.excludePatterns))
+  check('PR4 global rules come first in the union', JSON.stringify(p4.excludePatterns) === JSON.stringify(['*.iso', ...DEFAULT_EXCLUDES]), JSON.stringify(p4.excludePatterns))
 
   // PR5 记录级 excludePatterns 整体替换默认（log 上行），全局规则仍叠加；patch
   // 合并保留既有覆盖字段（intervalMin 30 不丢，经 dirIntervalMin 读出）
@@ -114,7 +114,7 @@ test('插件同步虚拟行设置路由（PR1–PR8，强顺序链）', () => {
   const p7 = dirs.dirSyncPrefs(row1)
   check(
     'PR7 resetDirOverrides clears prefs and the effective rules fall back to defaults',
-    state.prefs.ztoolsPluginSyncOverrides === null && row1.overrides == null && JSON.stringify(p7.excludePatterns) === JSON.stringify(['*.iso', ...TRIO]) && p7.concurrency === 4,
+    state.prefs.ztoolsPluginSyncOverrides === null && row1.overrides == null && JSON.stringify(p7.excludePatterns) === JSON.stringify(['*.iso', ...DEFAULT_EXCLUDES]) && p7.concurrency === 4,
     JSON.stringify({ prefs: state.prefs.ztoolsPluginSyncOverrides, excludePatterns: p7.excludePatterns, concurrency: p7.concurrency })
   )
 

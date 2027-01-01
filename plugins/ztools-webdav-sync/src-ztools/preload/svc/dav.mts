@@ -874,7 +874,7 @@ async function runCapabilityProbe(cfg: EngineCfg, pathKey: string, cachedCommon:
  * @returns 目标路径的生效能力视图（含 tier / writable / writeReason）；探测无法进行时
  *          返回 degraded 结果（不抛出、不落缓存）
  */
-export async function probeCapabilities(cfg: EngineCfg, force?: boolean, remotePath?: string): Promise<DavCapabilities> {
+export async function probeCapabilities(cfg: EngineCfg, force?: boolean, remotePath?: string, readOnly = false): Promise<DavCapabilities> {
   const pathKey = storage.normalizeRemoteKey(remotePath || '/')
   let state: any = null
   try {
@@ -891,6 +891,8 @@ export async function probeCapabilities(cfg: EngineCfg, force?: boolean, remoteP
   let write = cached && writePaths[pathKey] && typeof writePaths[pathKey].writable === 'boolean' ? writePaths[pathKey] : null
   let probed = false
   if (!common || !write) {
+    // 预演不能向服务器写入临时探测文件。
+    if (readOnly) return degradedCaps('预演使用保守的服务器能力估计')
     probed = true
     const r = await runCapabilityProbe(cfg, pathKey, common)
     if (r.fatal) return degradedCaps(r.fatal, r.fatalTech)
@@ -913,9 +915,9 @@ export async function probeCapabilities(cfg: EngineCfg, force?: boolean, remoteP
  * 同步轮内部取能力：缓存优先，缺失 / 过期才现场探测（请求计入轮次开销但不计入传输进度）。
  * 写权限按同步目录的远端根路径判定：同一服务器下不同子树可各自落 A/B/C 档。
  */
-export async function getSyncCapabilities(cfg: EngineCfg, remotePath?: string): Promise<DavCapabilities> {
+export async function getSyncCapabilities(cfg: EngineCfg, remotePath?: string, readOnly = false): Promise<DavCapabilities> {
   try {
-    return await probeCapabilities(cfg, false, remotePath)
+    return await probeCapabilities(cfg, false, remotePath, readOnly)
   } catch (e: any) {
     return degradedCaps('暂时无法检测服务器能力，稍后会自动重试', `能力探测异常：${(e && e.message) || e}`)
   }

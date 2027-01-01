@@ -14,7 +14,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { makeCheck, UNIT_HERE as HERE } from '../harness.mjs'
 
 const PRELOAD = path.join(HERE, '..', '..', 'src-ztools', 'preload')
@@ -39,6 +39,41 @@ const entryOf = (n) => ({
   rsize: 100 + n,
   rmtimeMs: 1700000000100 + n,
   retag: `"e${n}"`,
+})
+
+test.skipIf(process.platform !== 'win32')('状态文件暂时被占用时重试，持续失败时保留旧文件', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wdsync-store-rename-'))
+  const rename = fs.promises.rename
+  let attempts = 0
+  let blocked = 1
+  const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+    if (path.basename(to) === 'meta.json' && ++attempts <= blocked) {
+      throw Object.assign(new Error('temporary file lock'), { code: 'EPERM' })
+    }
+    return rename(from, to)
+  })
+  try {
+    await store.setRootForTest(root)
+    const state = await openStore()
+    const dir = store.baselineDirPath(await store.getDeviceId(), dirOpts.localPath, dirOpts.remotePath)
+    const file = path.join(dir, 'meta.json')
+    state.meta.lastDeepVerifyAt = 123
+    await state.saveMeta()
+    expect(attempts).toBe(2)
+    expect(JSON.parse(await fsp.readFile(file, 'utf8')).lastDeepVerifyAt).toBe(123)
+
+    attempts = 0
+    blocked = Infinity
+    state.meta.lastDeepVerifyAt = 456
+    await expect(state.saveMeta()).rejects.toMatchObject({ code: 'EPERM' })
+    expect(attempts).toBe(5)
+    expect(JSON.parse(await fsp.readFile(file, 'utf8')).lastDeepVerifyAt).toBe(123)
+    expect((await fsp.readdir(dir)).filter(name => name.startsWith('meta.json.tmp-'))).toEqual([])
+  } finally {
+    spy.mockRestore()
+    await store.setRootForTest(ROOT)
+    await fsp.rm(root, { recursive: true, force: true })
+  }
 })
 
 test('存储层单元（U1–U18，强顺序链）', async () => {

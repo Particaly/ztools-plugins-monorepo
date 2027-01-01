@@ -1153,3 +1153,18 @@ export async function davRequest(cfg: EngineCfg, method: string, remotePath: str
     redirects++
   }
 }
+
+/**
+ * 判定错误是否属「网络类」（summary.failureClass 的逐条输入）。
+ * 与整轮熔断的计数口径完全一致（requestWithRetry 的 noteFailure 判定）：
+ * 网络层异常耗尽重试（NETWORK）、熔断快速失败（CIRCUIT_OPEN）、终态 429/423/5xx。
+ * 与 classifyOpFailure 的分工：后者决定单文件失败后的处置（退避表 / 当轮重试 / 报错），
+ * 本函数只回答「这条失败可否归因为服务器不可用」—— 供调度层跨轮退避的机器可读归纳，
+ * 4xx 条件保护（412/REMOTE_CHANGED）与本地 IO 类不算网络类。
+ */
+export function networkFailure(e: any): boolean {
+  if (!e || typeof e !== 'object') return false
+  if (e.code === 'NETWORK' || e.code === 'CIRCUIT_OPEN') return true
+  const st = Number(e.status) || 0
+  return st === 429 || st === 423 || (st >= 500 && st < 600)
+}

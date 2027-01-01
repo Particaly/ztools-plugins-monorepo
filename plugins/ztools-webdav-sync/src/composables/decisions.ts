@@ -1,3 +1,4 @@
+import { dirDecisionConnection } from './store-dirs'
 import type { DecisionLogEntry, SyncDir } from '../env.d'
 
 /**
@@ -32,7 +33,7 @@ export async function loadDecisionHistory(dirs: SyncDir[]): Promise<DecisionHist
           localPath: d.localPath,
           remotePath: d.remotePath,
           mode: d.mode,
-        })) as DecisionLogEntry[]
+        }, dirDecisionConnection(d))) as DecisionLogEntry[]
         for (const e of entries || []) rows.push({ ...e, dirName: d.name })
       } catch {
         /* 单目录读取失败跳过，历史列表不完整优于打不开 */

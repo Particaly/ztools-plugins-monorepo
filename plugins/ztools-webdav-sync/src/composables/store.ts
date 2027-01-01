@@ -17,7 +17,6 @@ import type {
   DirOverrides,
   DirStatus,
   Prefs,
-  RegistryReconcileResult,
   SchedulerEvent,
   SchedulerSlotView,
   SyncDir,
@@ -32,7 +31,6 @@ import { ZTOOLS_PLUGINS_DIR_ID, resolveDirPrefs } from '../../src-ztools/preload
 import {
   state,
   conflictResolvers,
-  pluginPromptResolvers,
   cancelRequested,
   capStr,
   persist,
@@ -193,6 +191,11 @@ function applyRoundEnd(ev: Extract<SchedulerEvent, { type: 'round-end' }>) {
     if (summary) dir.lastResult = summary
     dir.lastSyncAt = Date.now()
     toast.info('已取消同步')
+  } else if (summary?.permissionWait) {
+    dir.status = 'idle'
+    dir.justCompleted = false
+    dir.errorMessage = null
+    dir.errorDetail = null
   } else if (disp && disp.tone === 'breaker') {
     // 熔断归因：状态文案固定为一句人话，最后失败原因折叠进 errorDetail（悬浮 title 可见）
     dir.status = 'error'
@@ -239,11 +242,8 @@ function applyRoundEnd(ev: Extract<SchedulerEvent, { type: 'round-end' }>) {
   const heldCount =
     (Number(summary?.deleteHeld) || 0) + (Number(summary?.deferredConflicts) || 0) + (Number(summary?.rootLostHeld) || 0)
   if (heldCount > 0) void refreshPendingConflicts(dir)
-  // 插件同步虚拟行：注册表对账在调度器轮末异步执行（fire-and-forget），降级
-  // 状态略晚于本事件落地 —— 延迟一拍再取，让「未授权 / 旧宿主」提示条及时出现
-  if (ev.dirId === ZTOOLS_PLUGINS_DIR_ID && !ev.cancelled) {
-    setTimeout(() => void refreshPluginRegistryState(), 1500)
-  }
+  // 插件同步在轮次开始时检查权限，轮末可立即读取结果。
+  if (ev.dirId === ZTOOLS_PLUGINS_DIR_ID && !ev.cancelled) void refreshPluginRegistryState()
   // 本轮结束：清空「应用到全部」勾选，下一轮冲突重新询问
   state.conflictApplyAll = false
   // 立即 persist（不防抖）：轮末承载 lastSyncAt / lastResult / 挂起摘要落盘，
@@ -271,34 +271,6 @@ function queueSchedulerConflict(ev: Extract<SchedulerEvent, { type: 'conflict' }
   })
 }
 
-/**
- * 调度器转发的「运行中插件需要更新」询问（kind=manual 且本机订阅在线）：进弹窗
- * 队列，用户选择经 scheduler.resolvePluginPrompt 回传 —— 'uninstall' = 卸载命中
- * 插件（保留插件数据）并继续本轮同步；'skip' = 本轮跳过相关文件（与转发超时同
- * 语义）。
- */
-function queueSchedulerPluginPrompt(ev: Extract<SchedulerEvent, { type: 'plugin-running' }>) {
-  const prompt = { promptId: ev.promptId, dirId: ev.dirId, items: ev.items }
-  state.pluginPromptQueue.push(prompt)
-  if (!state.activePluginPrompt) state.activePluginPrompt = state.pluginPromptQueue[0]
-  pluginPromptResolvers.set(ev.promptId, (choice) => {
-    const sched = window.services?.scheduler
-    if (!sched) return
-    sched.resolvePluginPrompt(ev.promptId, choice)
-  })
-}
-
-/** 用户在运行中插件弹窗做出选择（队列推进与冲突弹窗同款；无引擎在等时为 no-op） */
-export function resolvePluginPrompt(choice: 'uninstall' | 'skip') {
-  const cur = state.activePluginPrompt
-  if (!cur) return
-  const resolve = pluginPromptResolvers.get(cur.promptId)
-  pluginPromptResolvers.delete(cur.promptId)
-  state.pluginPromptQueue = state.pluginPromptQueue.filter((p) => p !== cur)
-  state.activePluginPrompt = state.pluginPromptQueue[0] ?? null
-  resolve?.(choice)
-}
-
 /** 调度器事件入口（单一 listener 分发） */
 function handleSchedulerEvent(ev: SchedulerEvent) {
   switch (ev.type) {
@@ -316,9 +288,6 @@ function handleSchedulerEvent(ev: SchedulerEvent) {
       break
     case 'conflict':
       queueSchedulerConflict(ev)
-      break
-    case 'plugin-running':
-      queueSchedulerPluginPrompt(ev)
       break
     case 'pending-conflicts':
       applyPendingConflicts(ev.dirId, ev.items)
@@ -837,7 +806,6 @@ export function useStore() {
     resolveConflict,
     deferConflict,
     openConflictFor,
-    resolvePluginPrompt,
     pendingConflictTotal,
     pendingCenterGroups,
     openPendingCenter,

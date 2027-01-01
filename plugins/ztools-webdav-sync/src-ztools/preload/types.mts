@@ -183,6 +183,8 @@ export interface SyncSummary {
   tier?: DavTier
   /** 本轮因他机持锁而让出（零传输成功返回，非错误；引擎侧字段，UI 暂不依赖） */
   yielded?: boolean
+  /** 宿主尚未授权或不提供插件同步接口，本轮未处理任何数据。 */
+  permissionWait?: boolean
   /** 让出轮的规划传输项数（信息性字段：规划了 N 项因让出未执行；仅 yielded 时存在） */
   planned?: number
   /**
@@ -288,19 +290,15 @@ export interface Prefs {
    * ignoreHidden 独立。默认空数组。
    */
   excludePatterns?: string[]
-  /**
-   * 实验功能（默认关）：ZTools 插件目录同步。开启后同步列表出现一条固定 id
-   *（'ztools-plugins'）的虚拟记录：本地目录自动发现（~/.ztools/plugins，用户
-   * 不可修改）、远端按平台隔离（<父目录>/ztools-plugins/<platformKey>，防止
-   * 不同平台的设备互相同步不兼容的插件）。该记录不可修改文件夹设置，也不可
-   * 移除 —— 只能关本开关；发现逻辑见 ztools-plugins.mts（单一事实源）。
-   */
+  /** 默认关闭。开启后统一同步安装清单、私有安装包、数据文件和当前账号的插件文档。 */
   ztoolsPluginSync?: boolean
+  /** 单独同意读写当前账号的插件文档及附件。 */
+  ztoolsPluginDocuments?: boolean
   /** 插件同步虚拟记录的行级暂停（true = 该记录停用，自动与手动同步都跳过；缺省 false） */
   ztoolsPluginSyncPaused?: boolean
   /**
    * 【实验：ZTools 插件同步】云端存储位置的父目录（用户可选；'' / 缺省 = 云端根）。
-   * 实际同步根 = <该目录>/ztools-plugins/<platformKey> —— ztools-plugins 与平台段
+   * 实际同步根 = <该目录>/ztools-plugins/v2 —— ztools-plugins 与版本段
    * 固定追加、不随选择改变，多台设备各选同一个父目录即可互通（组装与规范化见
    * ztools-plugins.mts 的 ztoolsPluginsRemotePath）。更换父目录后远端基线随
    * remotePath 键更换：首轮把本机插件重新上传到新位置，旧位置内容不迁移不删除。
@@ -309,7 +307,7 @@ export interface Prefs {
   /**
    * 【实验：ZTools 插件同步】记录级排除规则（三态；组装口径见
    * pluginSyncExcludePatterns）：null / undefined / 非数组 = 未自定义 → 生效
-   * 内置默认（PLUGIN_SYNC_DEFAULT_EXCLUDES，忽略运行时数据库文件）；数组
+   * 内置默认（PLUGIN_SYNC_DEFAULT_EXCLUDES，默认包含数据库文件）；数组
    * （含空数组）= 用户显式配置 → 整体替换默认。无论何态，全局 excludePatterns
    * 都继续叠加生效。设置页「ZTools 插件同步」卡片内的排除规则编辑器读写本字段。
    */
@@ -363,7 +361,7 @@ export interface Prefs {
    */
   pluginUnavailableDismissed?: boolean | string
   /**
-   * 插件同步行「注册表对账降级」提示条不再显示：记录关闭时的对账状态
+   * 插件同步行权限提示的关闭记录，按当时状态区分
    *（'pending' / 'denied' / 'unavailable'）。状态变化（如批准授权、宿主升级）后重新提示。
    */
   registrySyncDismissed?: string
@@ -383,16 +381,8 @@ export interface Prefs {
  */
 export const ZTOOLS_PLUGINS_DIR_ID = 'ztools-plugins'
 
-/**
- * 「ZTools 插件同步」记录的内置默认排除规则：忽略插件运行时生成的数据库文件
- *（*.db 与 SQLite 边车 *.db-wal / *.db-shm）。这类文件是机器本地运行时状态
- *（如 Everything 的全盘搜索索引：体积大、持续变脏、索引的是本机盘符，跨设备
- * 同步毫无意义），由各电脑各自维护。刻意不进 excludes.mts 的内置垃圾链 ——
- * 那条链对所有同步目录生效且用户不可关闭，而 .db 在普通文件夹同步场景可能是
- * 用户业务数据、在插件目录也可能是插件自带的种子数据文件；本默认值只作用于
- * 插件同步这一条虚拟记录，且用户可改（三态见 ztoolsPluginSyncExcludePatterns）。
- */
-export const PLUGIN_SYNC_DEFAULT_EXCLUDES = ['*.db', '*.db-wal', '*.db-shm']
+/** 数据文件默认包含数据库及其配套文件，仍允许用户追加排除规则。 */
+export const PLUGIN_SYNC_DEFAULT_EXCLUDES: string[] = []
 
 /**
  * 「ZTools 插件同步」记录生效的排除规则（前后端单一口径的纯函数）：全局规则
@@ -455,6 +445,7 @@ export interface ZtoolsPluginSyncOverridesInput extends DirPrefsOverridesInput {
  * import services（会成环），形状在此独立定义、由结构化类型双向约束。
  */
 export interface ResolvedDirPrefs {
+  ztoolsPluginDocuments?: boolean
   ignoreHidden: boolean
   concurrency: number
   conflictStrategy: Prefs['conflictStrategy']
@@ -499,6 +490,7 @@ export function resolveDirPrefs(
   const csOf = (v: unknown): Prefs['conflictStrategy'] | undefined =>
     v === 'ask' || v === 'local' || v === 'remote' || v === 'both' ? v : undefined
   return {
+    ...(p.ztoolsPluginDocuments === true ? { ztoolsPluginDocuments: true } : {}),
     ignoreHidden: boolOr(o.ignoreHidden, p.ignoreHidden) ?? true,
     concurrency: posIntOf(o.concurrency) ?? posIntOf(p.concurrency) ?? 4,
     conflictStrategy: csOf(o.conflictStrategy) ?? csOf(p.conflictStrategy) ?? 'ask',
@@ -533,75 +525,20 @@ export interface ZtoolsPluginsSyncDesc {
   pluginsDir: string
   /** 平台目录名（mac / windows / linux；未知平台原样使用 platform 值，保持隔离语义） */
   platformKey: string
-  /** 平台隔离的远端同步根（<可选父目录>/ztools-plugins/<platformKey>；父目录缺省为云端根） */
+  /** 各平台共享的远端同步根（<可选父目录>/ztools-plugins/v2；父目录缺省为云端根） */
   remotePath: string
   /** 插件目录当前是否可用（存在且为目录） */
   available: boolean
   /** 不可用原因（面向用户的一句话；available=true 时缺省） */
   reason?: string
-  /**
-   * 注册表对账（无感同步第二段）的降级形态（渲染层异步注入：describe 不填，
-   * 经 services.ztoolsPlugins.registryState() 刷新后合并进虚拟行；缺省 undefined
-   * = 尚未探测，UI 不提示）：'ok' = 已授权正常；'pending' = 已向宿主提交高级
-   * API 授权申请，等用户在设置页批准（批准后实时生效，无需重开插件）；
-   * 'denied' = 宿主无申请通道（旧版宿主），实体同步但插件不会自动登记；
-   * 'unavailable' = 宿主未注入 internal 命名空间（更旧），同样不登记
-   */
+  /** 插件管理权限状态，缺少权限或宿主接口时暂停整轮插件同步。 */
   registrySync?: 'ok' | 'pending' | 'denied' | 'unavailable'
 }
 
-/**
- * 插件注册表对账一次执行的结果（services.ztoolsPlugins.reconcileRegistry 的
- * 返回与 registryState 的最近状态共用形状；对账逻辑见 ztools-registry.mts）。
- */
-export interface RegistryReconcileResult {
-  /**
-   * ok = 有产出（可能含变更）；noop = 无任何变化；pending = 权限申请已提交
-   * 等待审批；denied / unavailable = 降级；error = 异常
-   */
-  status: 'ok' | 'noop' | 'pending' | 'denied' | 'unavailable' | 'error'
-  /** 本轮从 manifest / 孤儿实体新登记的插件名列表 */
-  adopted: string[]
-  /** 本轮同步卸载或经两轮幽灵核验后移除注册记录的插件名列表 */
-  removed: string[]
-  /** 本轮是否改写了 manifest 文件（改写会触发 watcher → 下一轮上传） */
-  wroteManifest: boolean
-  /** 本轮提交 / 确认过的高级 API 申请通道名（仅 status='pending' 时存在） */
-  requested?: string[]
-  /** 降级 / 异常原因（denied 携带宿主的鉴权拒绝文案；UI 诊断用） */
+/** 最近一次检查宿主同步能力的结果。 */
+export interface PluginSyncStatus {
+  status: 'ok' | 'pending' | 'denied' | 'unavailable'
   error?: string
-}
-
-/**
- * 「运行中插件需要更新」询问的条目（引擎预检门的命中产出；渲染层弹窗展示与
- * 卸载操作的数据源）。一个运行中的插件实体（顶层 asar 或目录）只产出一条。
- */
-export interface PluginRunningPromptItem {
-  /** 其他设备已卸载该插件，确认后不再重新安装。 */
-  removal?: boolean
-  /** 插件展示名（注册表 / manifest 记录的 title，回落 name；无记录时为实体文件名） */
-  name: string
-  /**
-   * 插件图标（可直接用于 `<img src>`：file:// / data: / http(s): URL）。来自
-   * 注册表 / manifest 记录的 logo 字段（相对路径按本机插件目录重建为 file://）；
-   * 无记录或无图标时缺省 —— 渲染层回落通用插件图标。注意卸载前实体仍在，图标
-   * 文件此刻可读；加载失败由渲染层兜底。
-   */
-  logo?: string
-  /** 命中文件相对插件目录的路径（顶层 asar 文件或目录实体内的文件，'/' 分隔） */
-  rel: string
-  /** 运行中实体绝对路径（宿主 getRunningPlugins 的原值；卸载操作的入参） */
-  entityPath: string
-}
-
-/**
- * 「运行中插件需要更新」询问载荷（引擎 → 调度器 → 渲染层弹窗）：
- * 引擎在传输前预检发现「本轮要覆盖 / 删除的文件属于正在运行的插件」时组装；
- * 用户选择 'uninstall'（卸载这些插件、保留数据并继续同步）或 'skip'（本轮跳过
- * 相关文件）。
- */
-export interface PluginRunningPromptInfo {
-  items: PluginRunningPromptItem[]
 }
 
 /** 冲突信息（渲染层弹窗展示用） */
@@ -721,15 +658,6 @@ export type SchedulerEvent =
   | { type: 'round-end'; dirId: string; summary: SyncSummary | null; error: string | null; cancelled: boolean }
   | { type: 'conflict'; conflictId: string; dirId: string; info: ConflictInfo }
   | { type: 'pending-conflicts'; dirId: string; items: Array<{ rel: string; createdAt: number; choice?: string; kind?: string; [k: string]: unknown }>; newlyNotified: boolean }
-  /**
-   * 「运行中插件需要更新」询问（手动轮且渲染层在线时转发，同 conflict 的通道
-   * 形态）：引擎传输前预检发现本轮要覆盖 / 删除的文件属于正在运行的插件 ——
-   * Windows 上运行中插件的 asar 被进程占用，覆盖 / 删除必然失败。渲染层弹窗
-   * 询问是否卸载这些插件（保留数据）；经 resolvePluginPrompt 应答
-   *（'uninstall' = 卸载并继续 / 'skip' = 本轮跳过），转发超时与渲染层离线均按
-   * 'skip' 结算。
-   */
-  | { type: 'plugin-running'; promptId: string; dirId: string; items: PluginRunningPromptItem[] }
   | { type: 'config-applied'; dirsCount: number }
   /**
    * 调度器自身异常。默认面向日志（渲染层只 console 记录，不弹提示）；
@@ -790,13 +718,6 @@ export interface SchedulerApi {
   /** 应答转发来的冲突（kind=manual 且渲染层在线时的弹窗选择）；'defer' = 弹窗「稍后处理」 */
   resolveConflict(conflictId: string, choice: 'local' | 'remote' | 'both' | 'defer', applyToRemaining?: boolean): boolean
   /**
-   * 应答转发来的「运行中插件需要更新」询问（plugin-running 事件的弹窗选择）：
-   * 'uninstall' = 卸载命中的插件（保留插件数据）并继续本轮同步 —— 云端若有
-   * 新版本会随即下载并重新登记；'skip' = 本轮跳过相关文件。
-   * @returns 是否确有等待中的该询问
-   */
-  resolvePluginPrompt(promptId: string, choice: 'uninstall' | 'skip'): boolean
-  /**
    * 轮末展示摘要（纯函数）—— 熔断轮归因「服务器连续无响应」+ 最后失败摘要、
    * 相同错误消息折叠为一条、挂起冲突轮收尾「部分完成，有 N 个待处理冲突」。
    */
@@ -805,7 +726,7 @@ export interface SchedulerApi {
 
 /** 轮末展示摘要（scheduler.summarizeRound 的返回形状；纯函数产出） */
 export interface RoundDisplay {
-  tone: 'cancelled' | 'breaker' | 'error' | 'partial' | 'ok'
+  tone: 'cancelled' | 'breaker' | 'error' | 'partial' | 'ok' | 'permission'
   title: string
   detail?: string
   /** breaker 轮附带：连续网络类失败数（tone='breaker' 时存在） */
@@ -870,7 +791,7 @@ export type PendingChoice = 'local' | 'remote' | 'both' | 'delete' | 'keep' | 'u
  * local.size 携带受影响的基线文件数，remote 恒为空指纹。
  */
 export interface PendingRecord {
-  local: { size: number; mtimeMs: number }
+  local: { size: number; mtimeMs: number; fingerprint?: string }
   remote: { size: number; mtimeMs: number; etag: string }
   createdAt: number
   /** 'delete' = 删除确认类挂起；'root-lost' = 远端根丢失决策类；缺省为冲突类 */
@@ -1028,9 +949,9 @@ export interface SyncLogEntry {
   /**
    * 轮次结果：ok 成功 / partial 部分完成（有挂起冲突或待确认删除，等用户处理）/
    * error 失败（error 携带首条人话原因）/ cancelled 用户取消 /
-   * yielded 他机正在同步，本轮让出（零传输）
+   * yielded 他机正在同步，本轮让出（零传输）/ permission 等待宿主权限或升级
    */
-  status: 'ok' | 'partial' | 'error' | 'cancelled' | 'yielded'
+  status: 'ok' | 'partial' | 'error' | 'cancelled' | 'yielded' | 'permission'
   /** 失败原因（status='error' 时的首条人话消息） */
   error?: string
   /** 计数摘要（SyncSummary 的展示子集；与简略行 / 详尽视图的头部共用） */
@@ -1059,13 +980,10 @@ export interface SyncLogEntry {
   /** 被截断未记录的错误数 */
   errorsDropped?: number
   /**
-   * 本轮轮末注册表对账新登记进宿主注册表的插件名（「ZTools 插件」虚拟行专属：
-   * 从云端回来的 manifest 记录 / 孤儿实体被采纳 —— 即「本轮安装了哪些来自云端的
-   * 插件」）。仅确有登记时存在（上限 50 个名字）；旧版本记录与其它目录不带。
-   * 注意与 adopted（规划期收敛文件数）无关 —— 对账发生在轮末，无法折进 SyncSummary。
+   * 本轮通过宿主安装的插件名称。仅插件同步行在确有安装操作时记录，最多 50 个名称。
    */
   registryAdopted?: string[]
-  /** 本轮对账移除的插件名（实体连续两轮缺位后的幽灵登记清理）；形态同上 */
+  /** 本轮根据云端卸载记录移除的插件名称，形态同上 */
   registryRemoved?: string[]
 }
 
@@ -1100,27 +1018,18 @@ export interface InternalApiPermissionStatus {
  * 生效，无需重开插件。
  */
 export interface ZToolsInternalApi {
-  /** 读取 ZTOOLS/ 命名空间文档（如 'plugins' 注册表）；未授权时 reject */
-  dbGet(key: string): Promise<any>
-  /** 覆盖写 ZTOOLS/ 命名空间文档；未授权时 reject */
-  dbPut(key: string, value: unknown): Promise<unknown>
-  /**
-   * 通知宿主刷新已安装插件列表与指令索引：登记后调用使列表即时刷新；
-   * 调用失败静默吞掉 —— 通知是增强不是关键路径，绝不回滚已生效的登记
-   */
-  notifyPluginsChanged?(): Promise<unknown>
-  /**
-   * 查询运行中插件的实体绝对路径列表（含主窗口视图与分离窗口；internal:
-   * get-running-plugins 通道，需在宿主设置页授权）。可选 —— 旧宿主未注入时
-   * 为 undefined，运行中插件预检据此降级（不做预检，锁定文件按既有错误处理）。
-   */
-  getRunningPlugins?(): Promise<string[]>
-  /**
-   * 卸载插件（internal:delete-plugin 通道，需授权）：宿主侧先停止运行实例、
-   * 移除注册记录，再按 options 决定是否清除插件数据；实体文件为**直接删除**
-   *（不经回收站）。可选 —— 可选性同 getRunningPlugins。
-   */
-  deletePlugin?(pluginPath: string, options?: { deleteData?: boolean }): Promise<{ success: boolean; error?: string }>
+  dbGet(key: string): Promise<unknown>
+  fetchPluginMarket(): Promise<{ success: boolean; data?: MarketPlugin[]; error?: string }>
+  installPluginFromMarket(plugin: MarketPlugin): Promise<PluginOperationResult>
+  installPluginFromPath(file: string): Promise<PluginOperationResult>
+  deletePlugin(pluginPath: string, options: { deleteData: false }): Promise<PluginOperationResult>
+  getPluginDataStats(): Promise<{ success: boolean; data?: Array<{pluginName: string; docCount: number; attachmentCount: number}>; error?: string }>
+}
+export const validDocId = (id: unknown): id is string => typeof id === 'string' && /^PLUGIN\/(?!webdav-sync(?:__dev)?\/)[^/]+\/.+/is.test(id) && id.startsWith('PLUGIN/')
+export interface MarketPlugin { name: string; version: string; platform?: string[]; sourceType?: string }
+export interface PluginOperationResult {
+  success: boolean
+  error?: string
 }
 
 /** ZTools 宿主 API（本插件用到的子集；preload 侧访问 window.ztools 的类型） */
@@ -1156,12 +1065,7 @@ export interface ZToolsApi {
    * 该方法 —— 缺失或失败时退回降级路径
    */
   requestInternalApiPermissions?(apis: string[], reason?: string): Promise<any>
-  /**
-   * 内部 API（window.ztools.internal）：ZTOOLS 注册表读写与列表刷新通知的
-   * 通道。可选 —— 旧宿主未注入该命名空间时为 undefined，调用方据此降级为
-   * 纯实体同步（不做注册表写入）；授权与否由宿主按调用鉴权，探测见
-   * ztools-registry.mts。
-   */
+  /** 插件管理和数据统计接口。 */
   internal?: ZToolsInternalApi
   /** 系统通知（挂起冲突提醒；preload 调度器使用，尽力而为） */
   showNotification?(body: string): void

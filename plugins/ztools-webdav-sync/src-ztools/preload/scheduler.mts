@@ -39,7 +39,7 @@ import { getHostPorts } from './host.mts'
 import { ZTOOLS_PLUGINS_DIR_ID, describeZtoolsPluginsSync } from './ztools-plugins.mts'
 import { pluginSyncExcludePatterns, resolveDirPrefs } from './types.mts'
 import { applyNetLimits, netTraffic } from './svc/net.mts'
-import type { ConflictChoice, ConflictInfo, Prefs, PluginRunningPromptInfo, RoundDisplay, SchedulerApi, SchedulerEvent, SchedulerSnapshot, SchedulerSlotView, SyncProgress, SyncSummary } from './types.mts'
+import type { ConflictChoice, ConflictInfo, Prefs, RoundDisplay, SchedulerApi, SchedulerEvent, SchedulerSnapshot, SchedulerSlotView, SyncProgress, SyncSummary } from './types.mts'
 // 仅类型导入（编译期擦除，不构成对 services 的运行时依赖 / 循环 require）：
 // SchedulerEngine.syncDirectory 的签名与引擎侧 syncDirectory 完全同形
 import type { DirCfg, EngineCfg, EnginePrefs, SyncHandlers } from './services.mts'
@@ -112,7 +112,7 @@ export interface SchedulerEngine {
    */
   peekDirtyPaths?(watcherId: string): string[] | null
   /** 读取挂起冲突（轮末事件外发用；可选；条目为 store 的 PendingListItem） */
-  listPendingConflicts?(dir: any): Promise<any[]>
+  listPendingConflicts?(dir: any, connection?: Pick<EngineCfg, 'serverUrl' | 'username'>): Promise<any[]>
 }
 
 /** 调度器门面：公共 SchedulerApi + 实例观测与宿主钩子（渲染层只用公共面） */
@@ -411,6 +411,7 @@ function summarizeRound(summary: SyncSummary | null | undefined, error: Error | 
   // 熔断轮：一句人话归因，最后失败原因（技术细节）放 detail
   if (br) return { tone: 'breaker', title: '服务器连续无响应，本次同步已暂停，稍后将自动重试', detail: String(br.reason || ''), consecutive: br.consecutive, errors }
   if (error) return { tone: 'error', title: errors[0] || String(error), errors }
+  if (sum?.permissionWait) return { tone: 'permission', title: '未执行插件同步，请检查宿主权限', errors: [] }
   if (deferred > 0 || deleteHeld > 0) {
     const parts: any[] = []
     if (deferred > 0) parts.push(`${deferred} 个冲突文件待选择`)
@@ -504,8 +505,6 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
   const listeners = new Set<(ev: SchedulerEvent) => void>()
   /** 转发冲突的等待表：conflictId → (choice) => void（渲染层经 resolveConflict 应答） */
   const conflictResolvers = new Map<string, (choice: ConflictChoice) => void>()
-  /** 转发「运行中插件需要更新」询问的等待表：promptId → (choice) => void（渲染层经 resolvePluginPrompt 应答） */
-  const pluginPromptResolvers = new Map<string, (choice: 'uninstall' | 'skip') => void>()
   /** 轮末等待者：{ dirId, afterSeq, resolve }（手动入口等待轮完成 / rerun 轮完成） */
   const roundWaiters: RoundWaiter[] = []
   /** 已注册的 watcher：dirId → { watcherId, localPath }（仅 leader 注册） */
@@ -881,7 +880,7 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
     // 实验功能「ZTools 插件同步」（ztools-plugins.mts 是发现的单一事实源）：
     // 开关开启时在用户目录之后合成固定 id 的目录配置 —— 本地目录自动发现、
     // 远端 = 用户所选父目录（ztoolsPluginSyncRemoteDir；缺省云端根）后固定跟上
-    // ztools-plugins/<平台> 两段，mode 恒 two-way、无目录级覆盖；行级暂停
+    // ztools-plugins/v2 两段，mode 恒 two-way、无目录级覆盖；行级暂停
     //（ztoolsPluginSyncPaused）映射为 enabled=false，与用户目录「停用」完全同构
     //（slot 保留、dirEligible 跳过）。该记录不落 dbStorage 的 dirs（渲染层虚拟行
     // 同样不持久化）：每次 reload 现场合成，配置权威仍是 prefs 开关。
@@ -889,8 +888,7 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
       const desc = describeZtoolsPluginsSync(typeof prefs.ztoolsPluginSyncRemoteDir === 'string' ? prefs.ztoolsPluginSyncRemoteDir : '')
       // 记录级目录覆盖（「同步设置」弹窗写入 prefs.ztoolsPluginSyncOverrides；
       // null / 非对象 = 跟随全局）：原样展开进 overrides，excludePatterns 除外 ——
-      // 它单独组装（全局规则 ∪ 记录级规则，未自定义时记录级取内置默认的运行时
-      // 数据库忽略，历史独立字段 ztoolsPluginSyncExcludePatterns 仍兼容读取），
+      // 它单独组装（全局规则 ∪ 记录级规则，兼容历史字段 ztoolsPluginSyncExcludePatterns），
       // 整体替换语义填入（并集已在组装函数内算好）。其余字段缺省时调度器各读取
       // 点的 o.X != null 守卫使其回落全局，与无覆盖同效。渲染层手动同步
       //（dirSyncPrefs）用同一函数组装，两路径同规则。
@@ -902,6 +900,7 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
         mode: 'two-way',
         enabled: prefs.ztoolsPluginSyncPaused !== true,
         overrides: {
+          ignoreHidden: false,
           ...po,
           excludePatterns: pluginSyncExcludePatterns(po.excludePatterns ?? prefs.ztoolsPluginSyncExcludePatterns, prefs.excludePatterns),
         },
@@ -1951,7 +1950,7 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
    * mixed 计入退避的取舍：mixed 含网络类成分，服务器可能整体不可达，保守计入。
    */
   function planNext(slot: DirSlot, o: RoundOutcome): void {
-    if (o.skipped || o.concurrent || o.cancelled || o.dryRun) {
+    if (o.skipped || o.concurrent || o.cancelled || o.dryRun || o.summary?.permissionWait) {
       // 未真正执行（锁竞争让路 / 引擎被其他入口占用 / 用户取消 / 预演轮）：
       // 不动任何计数 —— 预演没有改变任何文件，排程语义与轮前完全一致
       ensureIntervalSchedule(slot)
@@ -2038,8 +2037,8 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
     slot.traffic = null
     // 真实轮对目录做了全量对比同步，退避期合并的 watch 变化已被吸收；skipped /
     // concurrent / 预演轮没有真正同步，保留 watchHeld 待下一轮吸收
-    if (!skipped && !concurrent && !dryRun) slot.watchHeld = false
-    // 预演轮不发 round-end、不触发挂起提醒与注册表对账（零打扰 —— 渲染层行状态机、
+    if (!skipped && !concurrent && !dryRun && !summary?.permissionWait) slot.watchHeld = false
+    // 预演轮不发 round-end、不触发挂起提醒和安装通知（零打扰 —— 渲染层行状态机、
     // 待处理面板、系统通知通道都不被「预演一次」惊动；结果经 syncNow 返回值送达）
     if (!skipped && !dryRun) {
       slot.lastRound = {
@@ -2054,9 +2053,6 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
         error: error ? error.message || String(error) : null,
         cancelled,
       })
-      // 插件注册表对账已移至 services.syncDirectory 轮末收尾（登记产出折进当轮
-      // 同步记录，见该处注释）—— 本轮取消 / 预演 / 让位的跳过语义由包装层的
-      // cancelled / hints.dryRun 与「让位轮不经过 finally」自然承接
       // 挂起事件（UI 面板入口）+ 系统通知（同批只提醒一次：指纹 = 无 choice 的
       // 逐条类挂起 rel 排序集 + 未决策删除总数；处理后再出现新集合才再提醒）。
       // 触发条件覆盖冲突挂起（deferredConflicts）、删除确认挂起（deleteHeld ——
@@ -2067,8 +2063,9 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
       const deleteHeldCount = summary ? Number(summary.deleteHeld) || 0 : 0
       const rootLostCount = summary ? Number(summary.rootLostHeld) || 0 : 0
       if (summary && (Number(summary.deferredConflicts) > 0 || deleteHeldCount > 0 || rootLostCount > 0) && typeof engine.listPendingConflicts === 'function') {
+        const connection = cfgOf(slot) as unknown as EngineCfg
         engine
-          .listPendingConflicts(slot.dir)
+          .listPendingConflicts(slot.dir, { serverUrl: connection.serverUrl, username: connection.username })
           .then((items) => {
             // 逐条类 = 冲突 + 根丢失（删除确认类走 deleteHeld 真值口径，不进逐条集合）
             const openItems = (items || []).filter((it) => it && !it.choice && it.kind !== 'delete')
@@ -2238,9 +2235,6 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
         shouldAbort: () => slot.cancelRequested || !ownerRef.valid,
         // 预演轮不转发冲突（引擎侧不询问），回调仅为防御性兜底
         onConflict: !dryRun && kind === 'manual' && rendererOnline ? (info: ConflictInfo) => forwardConflict(slot, info) : () => 'defer',
-        // 运行中插件询问与冲突同通道形态：手动轮 + 渲染层在线才弹窗；
-        // 后台轮 / 预演 / 兜底路径按 skip 结算（本轮跳过相关文件，不报错）
-        onPluginRunning: !dryRun && kind === 'manual' && rendererOnline ? (info: any) => forwardPluginPrompt(slot, info) : () => 'skip',
         hints: {
           source: dryRun ? 'dry-run' : kind,
           dirtyPaths: dryRun ? undefined : dirty || undefined,
@@ -2448,34 +2442,6 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
   }
 
   /**
-   * 手动轮的「运行中插件需要更新」转发（与 forwardConflict 同通道形态）：本机
-   * 渲染层订阅在线时把询问交给渲染层弹窗，等待用户经 resolvePluginPrompt 应答
-   *（'uninstall' = 卸载命中插件（保留数据）并继续 / 'skip' = 本轮跳过）。同一时刻可能有多个询问
-   *（与冲突转发独立计数，各自等待），渲染层按队列逐个展示。TTL 兜底与冲突一致：
-   * 转发后渲染层消失时按 'skip' 结算 —— 引擎本轮跳过相关文件、两侧保持原样，
-   * 绝不挂死引擎与目录锁。定时器走 node:timers 真实通道，句柄经 makeTimer 登记。
-   */
-  function forwardPluginPrompt(slot: DirSlot, info: PluginRunningPromptInfo): Promise<'uninstall' | 'skip'> {
-    return new Promise((resolve) => {
-      const promptId = randomId()
-      const box: { entry: TimerEntry | null } = { entry: null }
-      let settled = false
-      const settle = (choice: 'uninstall' | 'skip') => {
-        if (settled) return
-        settled = true
-        if (box.entry) box.entry.dispose()
-        if (pluginPromptResolvers.get(promptId) === settle) pluginPromptResolvers.delete(promptId)
-        resolve(choice)
-      }
-      pluginPromptResolvers.set(promptId, settle)
-      const handle = nodeTimers.setTimeout(() => settle('skip'), CONFLICT_FORWARD_TTL_MS)
-      if (handle && typeof handle === 'object' && typeof handle.unref === 'function') handle.unref()
-      box.entry = makeTimer(() => nodeTimers.clearTimeout(handle as NodeJS.Timeout))
-      emit({ type: 'plugin-running', promptId, dirId: slot.id, items: info.items })
-    })
-  }
-
-  /**
    * 兜底本地跑（非 leader 手动 / 委托超时 / 领取者失联）：先核验（调用方已做），
    * 再取目录锁本地执行；冲突一律 defer。不占全局队列槽位（委托方直等结果），
    * 与 leader 轮的互斥由目录锁保证。返回结果，**不**做 settleRound（由调用方
@@ -2513,7 +2479,6 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
         onProgress: progressAt,
         shouldAbort: () => slot.cancelRequested,
         onConflict: () => 'defer',
-        onPluginRunning: () => 'skip',
         hints: {
           source: dryRun ? 'dry-run' : 'manual',
           op: dryRun ? undefined : op || undefined,
@@ -2818,20 +2783,6 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
       return true
     },
 
-    /**
-     * 渲染层应答转发的「运行中插件需要更新」询问（forwardPluginPrompt 挂起的
-     * Promise 在此解锁）。'uninstall' = 卸载命中插件（保留数据）并继续本轮同步；'skip' = 本轮
-     * 跳过相关文件（与转发超时同语义）。
-     * @returns 是否确有等待中的该询问
-     */
-    resolvePluginPrompt(promptId, choice) {
-      const resolve = pluginPromptResolvers.get(promptId)
-      if (!resolve) return false
-      pluginPromptResolvers.delete(promptId)
-      resolve(choice === 'uninstall' ? 'uninstall' : 'skip')
-      return true
-    },
-
     /** 宿主 PluginOut（preload 侧钩子转发；双发 PluginOut 靠幂等） */
     handlePluginOut(isKill) {
       if (isKill) {
@@ -2878,15 +2829,6 @@ function createScheduler(opts: SchedulerOpts): SchedulerFacade {
         }
       }
       conflictResolvers.clear()
-      // 运行中插件询问同款兜底：全部按 skip 收场（本轮跳过相关文件，不挂死引擎）
-      for (const [, resolve] of Array.from(pluginPromptResolvers)) {
-        try {
-          resolve('skip')
-        } catch (_) {
-          /* 忽略 */
-        }
-      }
-      pluginPromptResolvers.clear()
       for (const w of roundWaiters.splice(0)) {
         try {
           w.resolve({ error: new Error('调度器已清理') })

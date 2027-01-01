@@ -4,7 +4,7 @@
 import { computed } from 'vue'
 import { state, MAX_LIST_ITEMS, uid } from './store-core'
 import { openConflictFor } from './store-conflicts'
-import { syncDir } from './store-dirs'
+import { dirDecisionConnection, syncDir } from './store-dirs'
 import { toast } from './toast'
 import type { ConflictInfo, SyncDir } from '../env.d'
 
@@ -98,7 +98,7 @@ export async function refreshPendingConflicts(dir: SyncDir) {
   if (!window.services || state.demo) return
   const dirArg = { id: dir.id, localPath: dir.localPath, remotePath: dir.remotePath, mode: dir.mode }
   try {
-    const items = await window.services.sync.listPendingConflicts(dirArg)
+    const items = await window.services.sync.listPendingConflicts(dirArg, dirDecisionConnection(dir))
     dir.pendingConflicts = (items || []).slice(0, MAX_LIST_ITEMS)
     // 兜底刷新也是数据到手路径：事件丢失后的回窗口 / 冷启动 / 面板打开都经这里补弹
     autoPromptRootLost()
@@ -106,7 +106,7 @@ export async function refreshPendingConflicts(dir: SyncDir) {
     /* 读取失败保持旧值 */
   }
   try {
-    dir.deleteBatch = await window.services.sync.listDeleteBatch(dirArg)
+    dir.deleteBatch = await window.services.sync.listDeleteBatch(dirArg, dirDecisionConnection(dir))
   } catch {
     dir.deleteBatch = null
   }
@@ -185,7 +185,7 @@ export async function applyPendingChoices(dir: SyncDir, rels: string[], choice: 
   let okCount = 0
   try {
     for (const rel of rels) {
-      if (await window.services.sync.setPendingChoice(dirArg, rel, choice)) okCount++
+      if (await window.services.sync.setPendingChoice(dirArg, rel, choice, dirDecisionConnection(dir))) okCount++
     }
   } catch (e) {
     toast.error('操作失败，请重试', e instanceof Error ? e.message : String(e))
@@ -214,7 +214,7 @@ export async function applyDeleteScope(dir: SyncDir, rel: string, choice: 'delet
   if (!window.services || state.demo) return
   const dirArg = { id: dir.id, localPath: dir.localPath, remotePath: dir.remotePath, mode: dir.mode }
   try {
-    const res = await window.services.sync.setDeleteScope(dirArg, rel, choice)
+    const res = await window.services.sync.setDeleteScope(dirArg, rel, choice, dirDecisionConnection(dir))
     const scope = rel ? `「${rel}」` : ''
     toast.success(
       '已记录处理方式',
@@ -238,7 +238,7 @@ export async function ignorePendingConflict(dir: SyncDir, rel: string) {
   try {
     await window.services.sync.clearPendingConflict(
       { id: dir.id, localPath: dir.localPath, remotePath: dir.remotePath, mode: dir.mode },
-      rel
+      rel, dirDecisionConnection(dir)
     )
   } catch {
     /* 清除失败保留旧值 */
@@ -260,7 +260,8 @@ export async function resolveRootLost(dir: SyncDir, choice: 'upload' | 'remove-l
   const dirArg = { id: dir.id, localPath: dir.localPath, remotePath: dir.remotePath, mode: dir.mode }
   let ok = false
   try {
-    ok = (await window.services.sync.setPendingChoice(dirArg, '.', choice)) === true
+    const pending = dir.pendingConflicts?.find(p => p.kind === 'root-lost' && !p.choice)
+    if (pending) ok = await window.services.sync.setPendingChoice(dirArg, pending.rel, choice, dirDecisionConnection(dir))
   } catch (e) {
     toast.error('操作失败，请重试', e instanceof Error ? e.message : String(e))
     return

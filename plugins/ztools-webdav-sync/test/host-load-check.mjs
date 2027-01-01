@@ -6,7 +6,7 @@
  *
  * 两种安装形态各验一遍：
  *   1) 目录形态：preload 直接指向 src-ztools/preload/dist/services.js；
- *   2) asar 形态（zpx 的实体即 asar）：先用宿主的 @electron/asar 把 src-ztools
+ *   2) asar 形态（zpx 的实体即 asar）：先用插件依赖的 @electron/asar 把 src-ztools
  *      打成 asar，再让 preload 指向 asar 内的虚拟路径（Electron 内建 asar 支持）。
  * 打 asar 后顺带做打包产物内容检查：asar 内不得含 test/、node_modules/ 等仓库资产。
  *
@@ -36,7 +36,7 @@ const ELECTRON =
   process.platform === 'darwin'
     ? path.join(HOST, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
     : path.join(HOST, 'node_modules', 'electron', 'dist', 'electron.exe')
-const ASAR_BIN = path.join(HOST, 'node_modules', '@electron', 'asar', 'bin', 'asar.mjs')
+const ASAR_BIN = path.join(PLUGIN, 'node_modules', '@electron', 'asar', 'bin', 'asar.js')
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -86,7 +86,7 @@ async function main() {
   })
   const entries = listOut.split('\n').map((l) => l.trim().replace(/\\/g, '/')).filter(Boolean)
   const forbidden = entries.filter((e) => /(^|\/)(test|node_modules)(\/|$)|\.throttle-bench|\.dav-root/.test(e.replace(/^\/+/, '')))
-  const required = ['plugin.json', 'preload/dist/services.js', 'dist/index.html']
+  const required = ['plugin.json', 'preload/dist/services.js', 'preload/dist/plugin-sync-db-process.cjs', 'dist/index.html']
   const missingRequired = required.filter((r) => !entries.some((e) => e.replace(/^\/+/, '') === r))
   const packOk = forbidden.length === 0 && missingRequired.length === 0
   console.log(`${packOk ? '✅' : '❌'} host-load [package] entries=${entries.length} forbidden=${forbidden.length} missing=${missingRequired.length ? missingRequired.join(',') : '-'}`)
@@ -180,7 +180,9 @@ app.whenReady().then(async () => {
 `
     const mainFile = path.join(os.tmpdir(), `wdsync-hostcheck-main-${Date.now()}.cjs`)
     fs.writeFileSync(mainFile, mainJs)
-    const child = spawn(ELECTRON, [mainFile], { stdio: 'pipe' })
+    const env = { ...process.env }
+    delete env.ELECTRON_RUN_AS_NODE
+    const child = spawn(ELECTRON, [mainFile], { stdio: 'pipe', env })
     let payload = null
     let buf = ''
     const timer = setTimeout(() => {

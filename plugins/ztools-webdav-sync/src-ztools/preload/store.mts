@@ -62,6 +62,7 @@ import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import zlib from 'node:zlib'
+import { setTimeout as delay } from 'node:timers/promises'
 import { getHostPorts } from './host.mts'
 import type {
   BaselineEntry,
@@ -247,6 +248,23 @@ async function fsyncDirIfPossible(dirPath: string, spyKind?: string | null): Pro
   }
 }
 
+/** Windows 上新写入的文件偶尔会被短暂占用。只重试原子替换，始终保留旧文件直到替换成功。 */
+async function replaceStateFile(tmp: string, file: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.rename(tmp, file)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (process.platform !== 'win32' || attempt >= 4 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+        await fsp.unlink(tmp).catch(() => {})
+        throw error
+      }
+      await delay(25 * 2 ** attempt)
+    }
+  }
+}
+
 /** 原子写 JSON：tmp → fsync → rename → 目录 fsync（安全点 5；调用方保证目录已存在或自行 mkdir） */
 async function atomicWriteJson(file: string, obj: unknown): Promise<void> {
   await fsp.mkdir(path.dirname(file), { recursive: true })
@@ -259,7 +277,7 @@ async function atomicWriteJson(file: string, obj: unknown): Promise<void> {
   } finally {
     await fh.close()
   }
-  await fsp.rename(tmp, file)
+  await replaceStateFile(tmp, file)
   // rename 只保证可见性顺序；目录项的掉电级持久化须 fsync 父目录（Windows 跳过，见 fsyncDirIfPossible）
   await fsyncDirIfPossible(path.dirname(file), 'json-dir')
 }
@@ -554,7 +572,7 @@ function normalizeSyncRound(rd: any): SyncLogEntry | null {
   if (typeof rd.error === 'string' && rd.error) rec.error = String(rd.error).slice(0, 500)
   if (typeof rd.errorsDropped === 'number' && rd.errorsDropped > 0) rec.errorsDropped = rd.errorsDropped
   if (typeof rd.renamed === 'number' && rd.renamed > 0) rec.renamed = rd.renamed
-  // 注册表登记产出（「ZTools 插件」虚拟行轮末对账折入；白名单逐名过滤 + 截断 50，
+  // 宿主安装和卸载结果（仅「ZTools 插件」行记录；白名单逐名过滤 + 截断 50，
   // 与写入侧 buildSyncLogEntry 同上限）：畸形条目（非字符串 / 空名）剔除不连累整条
   const adoptNames = (v: any): string[] | null => {
     if (!Array.isArray(v)) return null
@@ -639,6 +657,8 @@ class DirStateStore {
   entries: Map<string, BaselineEntry>
   /** 快照是否可信；false = 快照损坏，引擎须按无基线保护模式运行 */
   loadedOk: boolean
+  /** 元数据文件缺失表示首次同步，损坏或不可读时不能用空值替代插件同步状态。 */
+  metaLoadedOk: boolean
   warnings: string[]
   /** WAL 中未了结的意图：id → intent 记录 */
   pendingIntents: Map<string, WalIntent>
@@ -720,6 +740,7 @@ class DirStateStore {
     this.keyInfo = keyInfo
     this.entries = new Map<any, any>()
     this.loadedOk = true
+    this.metaLoadedOk = true
     this.warnings = []
     this.pendingIntents = new Map<any, any>()
     this.failures = new Map<any, any>()
@@ -779,6 +800,8 @@ class DirStateStore {
       this.meta = { ...this.meta, ...metaDoc.data }
       delete this.meta.noiseFiles
       delete this.meta.fingerprintUnstable
+    } else if (metaDoc.kind !== 'missing') {
+      this.metaLoadedOk = false
     }
     // failures（持续失败退避表）：损坏 / 版本不识别一律按空处理并记 warning ——
     // 失败记录只是「避免每轮撞墙」的优化，绝不影响同步安全（基线与 WAL 不受牵连）；
@@ -821,7 +844,8 @@ class DirStateStore {
         // kind='delete'（删除确认类）/ 'root-lost'（根丢失决策类）原样保留；其余值按冲突类（无 kind）处理
         if (p && typeof p === 'object' && typeof p.createdAt === 'number' && p.local && typeof p.local === 'object' && p.remote && typeof p.remote === 'object') {
           const rec: PendingRecord = {
-            local: { size: Number(p.local.size) || 0, mtimeMs: Number(p.local.mtimeMs) || 0 },
+            local: { size: Number(p.local.size) || 0, mtimeMs: Number(p.local.mtimeMs) || 0,
+              ...(typeof p.local.fingerprint === 'string' ? { fingerprint: p.local.fingerprint } : {}) },
             remote: { size: Number(p.remote.size) || 0, mtimeMs: Number(p.remote.mtimeMs) || 0, etag: String(p.remote.etag || '') },
             createdAt: p.createdAt,
           }
@@ -1283,7 +1307,7 @@ class DirStateStore {
   setPending(
     rel: string,
     info: {
-      local?: { size?: number; mtimeMs?: number }
+      local?: { size?: number; mtimeMs?: number; fingerprint?: string }
       remote?: { size?: number; mtimeMs?: number; etag?: string }
       createdAt?: number
       choice?: string
@@ -1299,6 +1323,7 @@ class DirStateStore {
       local: {
         size: Number(info.local && info.local.size) || 0,
         mtimeMs: Number(info.local && info.local.mtimeMs) || 0,
+        ...(typeof info.local?.fingerprint === 'string' ? { fingerprint: info.local.fingerprint } : {}),
       },
       remote: {
         size: Number(info.remote && info.remote.size) || 0,
@@ -1629,7 +1654,7 @@ class DirStateStore {
     } finally {
       await fh.close()
     }
-    await fsp.rename(tmp, file)
+    await replaceStateFile(tmp, file)
     await fsyncDirIfPossible(this.dirPath, 'json-dir')
     // 重写以内存环形窗口为准：已被淘汰未落盘的轮次在此正式放弃（展示性数据，
     // 与旧整文件实现「落盘即写内存窗口」的语义一致）
@@ -1734,7 +1759,7 @@ class DirStateStore {
       } finally {
         await fh.close()
       }
-      await fsp.rename(tmp, snapFile)
+      await replaceStateFile(tmp, snapFile)
       // rename 后 fsync 目录（安全点 5）：让新快照的目录项掉电级落盘（Windows 跳过）
       await fsyncDirIfPossible(this.dirPath, 'compact-dir')
       // 注意：此处已身处 chain 任务内，只能调用「不再入链」的内部实现，否则自等死锁

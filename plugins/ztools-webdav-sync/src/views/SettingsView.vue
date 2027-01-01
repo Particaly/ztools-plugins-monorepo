@@ -298,6 +298,11 @@ const deepVerifyModel = computed<boolean>({
  * 经 prefs watch 维护），调度器侧按同一开关合成 slot；开启瞬间不触发同步，
  * 首轮由调度器排到下一个自动同步时间点。
  */
+const pluginDocumentsModel = computed<boolean>({
+  get: () => s.prefs.ztoolsPluginDocuments === true,
+  set: (v) => { s.prefs.ztoolsPluginDocuments = v },
+})
+
 const pluginSyncModel = computed<boolean>({
   get: () => s.prefs.ztoolsPluginSync === true,
   set: (v) => {
@@ -306,7 +311,7 @@ const pluginSyncModel = computed<boolean>({
 })
 
 /**
- * 插件同步的自动发现结果（preload describe：本机目录 / 平台隔离的远端目录）。
+ * 插件同步的自动发现结果（preload describe：本机目录 / 共享远端目录）。
  * describe 内部有磁盘 IO（fs.statSync），不能放进 computed 里随渲染同步重跑 ——
  * 改为 ref 存结果：挂载时先拉一次，云端父目录（ztoolsPluginSyncRemoteDir，
  * base 来源）变化时再拉；无 preload（浏览器预览）或 describe 不存在时为 null，
@@ -332,13 +337,13 @@ watch(
   }
 )
 
-/** 开关下方的说明文案（两行展示）：本机插件目录、平台隔离的云端目录（含所选父目录） */
+/** 开关下方的说明文案（两行展示）：本机插件目录、共享云端目录（含所选父目录） */
 const pluginSyncDescLines = computed(() => {
   const d = pluginSyncDesc.value
   if (!d) return null
   return {
     local: `本机插件目录 ${d.pluginsDir}`,
-    cloud: `云端 ${d.remotePath}（${d.platformKey} 平台专用）`,
+    cloud: `云端 ${d.remotePath}`,
   }
 })
 
@@ -354,7 +359,7 @@ function browsePluginSyncDir() {
 /**
  * 确认插件同步的云端文件夹：写入 prefs.ztoolsPluginSyncRemoteDir（经 prefs
  * 深度 watch 自动持久化，调度器 reload 后按同一父目录合成远端根）。最终同步
- * 根 = 所选目录之后固定跟上 ztools-plugins/<平台>；清空输入即恢复默认云端根。
+ * 根 = 所选目录之后固定跟上 ztools-plugins/v2；清空输入即恢复默认云端根。
  * 更换位置后旧云端内容不迁移不删除，首轮同步会把本机插件重新上传到新位置。
  * @param path 远端目录选择器回传的绝对路径（以 / 开头；容错补齐缺省的起始斜杠）
  */
@@ -366,7 +371,7 @@ function confirmPluginSyncDir(path: string) {
   s.prefs.ztoolsPluginSyncRemoteDir = next
   toast.success(
     '插件云端文件夹已更新',
-    next ? `插件将同步到 ${next}/ztools-plugins 下的平台子文件夹；旧位置的内容不会自动迁移` : '已恢复默认位置（云端的 ztools-plugins 文件夹）'
+    next ? `插件将同步到 ${next}/ztools-plugins/v2，旧位置的内容不会自动迁移` : '已恢复默认位置（云端的 ztools-plugins/v2 文件夹）'
   )
 }
 
@@ -795,17 +800,17 @@ function restoreDefaults() {
               <div class="pref-row flex items-center gap-3">
                 <div class="flex items-center gap-[3px] min-w-0">
                   <span class="text-[12px] font-medium text-ink-1">ZTools 插件同步</span>
-                  <InfoTip text="实验功能。插件按操作系统分开同步，换机或重装后可从云端找回。在一台电脑卸载已同步的插件，也会移除云端副本和其他同步设备上的同名插件，保留其他设备的插件数据。开启后会在下一个自动同步时间点执行。" />
+                  <InfoTip text="从 ZTools 读取已安装插件。市场可下载的插件只同步安装记录，其他设备从市场安装。市场未收录的插件按系统和架构保存，文件夹打包为 ZIP，ASAR 原样上传。卸载已同步的插件也会移除云端安装包和其他设备上的同名插件。" />
                 </div>
                 <span class="flex-spacer" />
                 <AppSwitch v-model="pluginSyncModel" />
               </div>
-              <!-- 云端存储位置：最终同步根 = 所选目录之后固定跟上 ztools-plugins/<平台>；
+              <!-- 云端存储位置：最终同步根 = 所选目录之后固定跟上 ztools-plugins/v2；
                    留空 = 默认云端根。多台设备须选择同一个文件夹才能互通 -->
               <div v-if="pluginSyncModel" class="flex flex-col gap-[6px]">
                 <div class="flex items-center gap-[3px]">
                   <span class="text-[12px] font-medium text-ink-1">云端文件夹</span>
-                  <InfoTip text="插件会存到所选文件夹下的 ztools-plugins 子文件夹（其中再按操作系统分文件夹）；多台设备请选择同一个文件夹。留空时默认放在云端的 ztools-plugins 文件夹；更换位置后旧云端内容不会自动迁移" />
+                  <InfoTip text="插件会存到所选文件夹下的 ztools-plugins/v2 目录。多台设备请选择同一个文件夹。留空时默认放在云端的 ztools-plugins/v2 文件夹；更换位置后旧云端内容不会自动迁移" />
                 </div>
                 <div class="flex gap-2">
                   <AppInput
@@ -814,7 +819,7 @@ function restoreDefaults() {
                     mono
                     sm
                     class="flex-1 min-w-0"
-                    placeholder="默认（/ztools-plugins）"
+                    placeholder="默认（/ztools-plugins/v2）"
                   />
                   <AppButton @click="browsePluginSyncDir">浏览…</AppButton>
                 </div>
@@ -826,11 +831,16 @@ function restoreDefaults() {
                   <span class="text-[11px] text-ink-4 leading-[1.5] break-words" :title="pluginSyncDescLines.cloud">{{ pluginSyncDescLines.cloud }}</span>
                 </div>
               </div>
-              <!-- 设置入口指引：排除规则与全部目录级设置在行菜单「同步设置」中调整 -->
+              <div v-if="pluginSyncModel" class="pref-row flex items-center gap-3">
+                <span class="text-[12px] font-medium text-ink-1">同步当前账号的插件文档与附件</span>
+                <InfoTip text="允许直接读写本机账号数据库中的插件数据，包含已卸载插件保留的数据。其他设备的修改和删除也会同步到本机。仅在你信任的 WebDAV 位置开启。" />
+                <span class="flex-spacer" />
+                <AppSwitch v-model="pluginDocumentsModel" />
+              </div>
               <div v-if="pluginSyncModel" class="flex items-start gap-[5px]">
                 <AppIcon name="info" :size="11" class="text-ink-4 shrink-0 mt-[2px]" />
                 <span class="text-[11px] text-ink-4 leading-[1.5] break-words"
-                  >插件运行时数据库（*.db 等）默认不同步；检查频率、冲突处理、排除规则、使用服务器等，在同步列表「ZTools 插件」记录的菜单 →「同步设置」中调整</span
+                  >同步安装和卸载记录。plugins-data 与 ztools-shared 按文件增量同步，跳过本插件自身。请只使用可信的 WebDAV 位置。</span
                 >
               </div>
             </div>
@@ -886,7 +896,7 @@ function restoreDefaults() {
       <RemoteDirModal
         v-if="showPluginDirPicker"
         title="选择插件云端文件夹"
-        subtitle="插件将同步到所选文件夹下的 ztools-plugins 子文件夹（其中再按操作系统分文件夹）；多台设备请选择同一个文件夹"
+        subtitle="插件将同步到所选文件夹下的 ztools-plugins/v2 目录。多台设备请选择同一个文件夹"
         :initial-path="s.prefs.ztoolsPluginSyncRemoteDir"
         @pick="confirmPluginSyncDir"
         @close="showPluginDirPicker = false"

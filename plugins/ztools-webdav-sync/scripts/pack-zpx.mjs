@@ -58,7 +58,7 @@ async function main() {
   if (!version) throw new Error('plugin.json 缺少 version')
 
   // 构建产物前置检查：缺了就提示先跑构建，避免打出残缺包
-  const required = ['plugin.json', 'logo.png', 'dist/index.html', 'preload/dist/services.js']
+  const required = ['plugin.json', 'logo.png', 'dist/index.html', 'preload/dist/services.js', 'preload/dist/plugin-sync-db-process.cjs']
   const missing = required.filter((r) => !fs.existsSync(path.join(SRC, r)))
   if (missing.length) {
     throw new Error(`缺少构建产物：${missing.join(', ')} —— 请先执行 npm run build`)

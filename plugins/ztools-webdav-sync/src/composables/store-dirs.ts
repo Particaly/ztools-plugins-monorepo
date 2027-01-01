@@ -4,7 +4,7 @@
 // （dirSyncPrefs / dirEngineCfg）、「ZTools 插件同步」虚拟行的发现与登记表状态。
 import { state, conflictResolvers, cancelRequested, capStr, persist, schedulePersist, uid, baseName, suggestRemote, normalizeRemote, isPluginSyncDir, flushPersist, configured, MAX_LIST_ITEMS } from './store-core'
 import { ZTOOLS_PLUGINS_DIR_ID, pluginSyncExcludePatterns, resolveDirPrefs } from '../../src-ztools/preload/types.mts'
-import type { ConflictChoice, DavConfig, DirOverrides, Prefs, RegistryReconcileResult, SyncDir, SyncLogEntry, SyncMode, SyncSummary, ZtoolsPluginsSyncDesc } from '../env.d'
+import type { ConflictChoice, DavConfig, DirOverrides, Prefs, PluginSyncStatus, SyncDir, SyncLogEntry, SyncMode, SyncSummary, ZtoolsPluginsSyncDesc } from '../env.d'
 import { toast } from './toast'
 import { MIN_INTERVAL_MIN } from './options'
 import { serverOfDir, setActiveServer } from './store-servers'
@@ -33,14 +33,14 @@ export function dirIntervalMin(d: SyncDir): number {
  * resolveDirPrefs —— 与 preload 调度器 prefsOf 同一函数（前后端单一口径，
  * 「无调度器直调引擎」与「调度器自动轮」两条路径同规则的前提）。
  * 插件同步虚拟行的覆盖存于 prefs.ztoolsPluginSyncOverrides（「同步设置」弹窗
- * 落点），excludePatterns 单独组装：全局规则 ∪ 记录级规则（未自定义时记录级取
- * 内置默认的运行时数据库忽略）—— 与调度器合成 slot 同一组装函数
+ * 落点），排除规则取全局规则与本行规则的并集。与调度器合成 slot 使用同一函数
  *（types.mts pluginSyncExcludePatterns），两路径同规则。
  * 限速（ratePerSec）不在其中：它属于网络层参数，经 dirEngineCfg 注入 netOpts。
  */
 export function dirSyncPrefs(d: SyncDir) {
   const overrides = isPluginSyncDir(d)
     ? {
+        ignoreHidden: false,
         ...(state.prefs.ztoolsPluginSyncOverrides ?? {}),
         excludePatterns: pluginSyncExcludePatterns(
           (state.prefs.ztoolsPluginSyncOverrides as { excludePatterns?: unknown } | null)?.excludePatterns ?? state.prefs.ztoolsPluginSyncExcludePatterns,
@@ -62,6 +62,13 @@ export function dirEngineCfg(d: SyncDir): DavConfig {
     cfg.netOpts = { ...cfg.netOpts, ratePerSec: d.overrides.ratePerSec }
   }
   return cfg
+}
+
+/** 待处理记录依赖连接身份，不需要连接密码。 */
+export function dirDecisionConnection(dir: SyncDir) {
+  if (!isPluginSyncDir(dir)) return undefined
+  const { serverUrl, username } = dirEngineCfg(dir)
+  return { serverUrl, username }
 }
 
 /** 用户请求取消同步的目录 id 集合：runSync 经 shouldAbort 注入引擎，轮末 finally 统一清除 */
@@ -141,6 +148,13 @@ export async function runSync(dir: SyncDir, opts?: { conflictStrategy?: Prefs['c
         hints: { source: 'manual', ...(opts?.op ? { op: opts.op } : {}) },
       }
     )
+    if (isPluginSyncDir(dir)) void refreshPluginRegistryState()
+    if (summary.permissionWait) {
+      dir.status = 'idle'
+      dir.justCompleted = false
+      dir.errorDetail = null
+      return
+    }
     dir.lastResult = summary
     // 云端占用估算：扫描到的全部文件字节（progress 已随轮末清空，这里最后留存一次）
     dir.lastBytesTotal = dir.progress?.scanBytesTotal ?? dir.lastBytesTotal
@@ -340,18 +354,16 @@ export async function latestDryRunRecord(dir: SyncDir): Promise<SyncLogEntry | n
 // 开关（prefs.ztoolsPluginSync）开启时，同步列表追加一条固定 id 的虚拟行：
 // 本地目录由 preload 自动发现（~/.ztools/plugins，用户不可修改）、远端目录 =
 // 用户可选的云端父目录（prefs.ztoolsPluginSyncRemoteDir，设置页「云端文件夹」）
-// 之后固定跟上 ztools-plugins/<platformKey> 两段。行与普通目录完全同构 —— 调度器
+// 之后固定跟上 ztools-plugins/v2 两段。行与普通目录完全同构 —— 调度器
 // slot / 轮末事件 / 冲突与待处理面板经同一 id 通道流转；差异只有四点：
 //   1. 不持久化到 dirs（persist 与 dirs watch 均过滤；调度器 reload 时按开关
 //      现场合成）；
-//   2. 身份字段不可修改（本地目录自动发现 / 远端按平台隔离 / 方式恒双向），
+//   2. 身份字段不可修改（本地目录自动发现 / 远端跨平台共享 / 方式恒双向），
 //      但目录级设置与服务器可改（「同步设置」弹窗）—— 落 prefs 的
 //      ztoolsPluginSyncOverrides / ztoolsPluginSyncServerId（该记录唯一可
 //      持久化的目录级状态，调度器 reload 合成 slot 时按同组 prefs 重建）；
 //   3. 启停走 prefs.ztoolsPluginSyncPaused（setDirEnabled 路由），删除即关开关；
-//   4. 排除规则享有内置默认（运行时数据库三件套，见 types.mts），与全局规则
-//      叠加生效 —— 组装统一走 pluginSyncExcludePatterns（dirSyncPrefs 与调度器
-//      同一函数，两路径同规则）。
+//   4. 通过 pluginSyncExcludePatterns 合并本行与全局的排除规则。
 
 /**
  * 维护「ZTools 插件同步」虚拟行：开关关闭时移除；开启时经 preload 的
@@ -360,8 +372,7 @@ export async function latestDryRunRecord(dir: SyncDir): Promise<SyncLogEntry | n
  * 传入：更换位置后行的远端路径即时跟随，调度器经 reload 用同一参数合成 slot。
  * 无 preload（浏览器预览）或 describe 不可用时保持现状：行不出现，开关仍可
  * 保存（回到宿主环境后 init / 切换开关时补上）。
- * 注入后异步刷新注册表对账状态（registrySync）：对账走 IPC（内部 API），describe
- * 是同步发现拿不到 —— 未授权 / 旧宿主的降级提示由此补齐（refreshPluginRegistryState）。
+ * 注入后刷新最近一次权限检查结果，供界面提示授权或升级宿主。
  */
 export function refreshPluginSyncRow() {
   const idx = state.dirs.findIndex((d) => isPluginSyncDir(d))
@@ -416,45 +427,28 @@ export function refreshPluginSyncRow() {
 }
 
 /**
- * 异步刷新虚拟行的注册表对账状态（registrySync）：读 preload 侧最近一次对账
- * 结果（调度器轮末 / init 时触发，本函数只读不触发对账），把降级形态合并进
- * 行的 pluginSyncInfo 供 DirRow 提示条渲染。无 preload / 尚未对账过（null）时
- * 保持现状 —— 提示条不出现（尚未对账意味着尚未同步，先让位给行级状态）。
+ * 读取最近一次权限检查结果，更新插件同步行的提示。尚未检查时保留当前状态。
  */
 export async function refreshPluginRegistryState() {
   if (!state.prefs.ztoolsPluginSync) return
   const row = state.dirs.find((d) => isPluginSyncDir(d))
   if (!row) return
-  let st: (RegistryReconcileResult & { at: number }) | null = null
+  let st: (PluginSyncStatus & { at: number }) | null = null
   try {
     st = window.services?.ztoolsPlugins?.registryState?.() ?? null
   } catch {
     st = null
   }
   if (!st) return
-  const registrySync =
-    st.status === 'ok' || st.status === 'noop'
-      ? 'ok'
-      : st.status === 'pending'
-        ? 'pending'
-        : st.status === 'denied'
-          ? 'denied'
-          : st.status === 'unavailable'
-            ? 'unavailable'
-            : undefined
+  const registrySync = st.status
   if (registrySync && row.pluginSyncInfo && row.pluginSyncInfo.registrySync !== registrySync) {
     row.pluginSyncInfo = { ...row.pluginSyncInfo, registrySync }
   }
 }
 
 /**
- * 注册表降级提示条的可见性判定（DirRow 渲染共用口径，收口于此以便单测）：只有
- * 降级态（pending / denied / unavailable）提示；'ok' 表示对账通道健康 —— 自动
- * 安装已在正常工作，绝不提示。此前 'ok' 在 DirRow 的文案三分支里掉进「缺少内部
- * API」兜底分支：授权批准后对账转 ok，提示条反而以错误文案重新出现（误报）。
- * 「不再显示」按关闭时的状态指纹：指纹一致不重复提示，状态变化后重新提示 ——
- * 含 ok → 再次降级的回归形态（此时指纹是旧降级态，与新状态不同，正常复出）。
- * @param registrySync 行上的对账状态（undefined = 尚未对账过 / 非插件行，不出条）
+ * 按当前权限状态和用户上次关闭时的状态决定是否显示提示。
+ * @param registrySync 当前检查结果，缺省表示尚未检查或该行是普通目录
  * @param dismissed 用户上次关闭提示条时记录的状态指纹（空串 / null = 从未关闭）
  * @returns 是否渲染提示条
  */
@@ -566,7 +560,7 @@ export function resetDirOverrides(id: string) {
  * 本地路径变更时目录名跟随更新；overrides 为整体替换（null 表示清除全部覆盖、跟随全局）。
  * 路径 / 方式变化会通过 dirs 的序列化 watch 触发 onDirsChanged，重挂文件监听并持久化。
  * 插件同步虚拟行：身份字段（本地 / 远端 / 方式）不可修改 —— 本地目录自动发现、
- * 远端按平台隔离、方式恒双向；仅目录级设置（ztoolsPluginSyncOverrides）与服务器
+ * 远端跨平台共享、方式恒双向；仅目录级设置（ztoolsPluginSyncOverrides）与服务器
  *（ztoolsPluginSyncServerId）落 prefs，行字段双写一份保证即时响应。
  */
 export function updateDir(id: string, patch: { localPath?: string; remotePath?: string; mode?: SyncMode; overrides?: DirOverrides | null; serverId?: string | null }) {

@@ -16,7 +16,7 @@ const store = useStore()
 
 /**
  * 【实验：ZTools 插件同步】虚拟行：本地目录由 ZTools 自动发现（不可修改）、
- * 远端目录按平台隔离。菜单与提示条据此特化 —— 「选择性同步」不出现（插件
+ * 远端目录跨平台共享。菜单与提示条据此特化 —— 「选择性同步」不出现（插件
  * 目录体量大且按子树勾选语义不适配），「移除同步」换成「关闭插件同步」
  *（等价于关掉设置里的实验开关）；「同步设置」可用：身份字段只读展示，
  * 目录级设置覆盖与服务器可改（落 prefs，见 store-dirs 虚拟行节注释）。
@@ -79,11 +79,9 @@ const pluginUnavailableVisible = computed(() => {
   if (typeof dismissed === 'string') return dismissed === '' || dismissed !== (props.dir.pluginSyncInfo?.reason || 'unavailable')
   return !dismissed
 })
-/** 注册表对账降级状态（undefined = 正常；提示条显隐与关闭标记的情境指纹） */
+/** 插件同步权限状态，用于显示和关闭提示 */
 const registrySyncState = computed(() => (isPlugin.value && pluginAvailable.value ? props.dir.pluginSyncInfo?.registrySync : undefined))
-/** 注册表降级提示条：只有降级态（pending / denied / unavailable）出条，'ok' = 对账
- *  健康（自动安装已在工作）绝不提示 —— 判定与「不再显示」指纹语义收口在
- *  store-dirs 的 registrySyncStripVisibleFor（单点维护，单测覆盖） */
+// 只有等待审批、未授权或宿主不支持时才显示提示。
 const registrySyncStripVisible = computed(() =>
   registrySyncStripVisibleFor(registrySyncState.value, store.state.prefs.registrySyncDismissed)
 )
@@ -92,7 +90,7 @@ const pendingStripVisible = computed(
   () => pendingOpen.value > 0 && dirPendingSignal(props.dir) > (props.dir.pendingStripMutedAt ?? 0)
 )
 
-/** 关闭注册表降级提示条：记录关闭时的对账状态，状态变化后重新提示 */
+/** 关闭权限提示，状态变化后重新显示 */
 function dismissRegistrySyncStrip() {
   store.state.prefs.registrySyncDismissed = registrySyncState.value || ''
 }
@@ -268,7 +266,7 @@ function handleConflict() {
 
 /**
  * 黄 / 红提示条的统一描述：六类条（demo 冲突 / 插件目录未发现 /
- * 注册表对账降级 / 失败 / 云端文件夹丢失 / 待处理挂起）共用同一渲染块 —— 新增条只
+ * 插件同步权限 / 失败 / 云端文件夹丢失 / 待处理挂起）共用同一渲染块 —— 新增条只
  * 加一个描述项，不再复制模板结构。完成摘要条（done strip）结构特殊（多段计数），
  * 不并入本表。渲染顺序即数组顺序：失败条在根丢失条之前（后者置位时前者不显示），
  * 待处理条最后 —— 与既有模板顺序一致。
@@ -323,10 +321,10 @@ const alertStrips = computed<AlertStrip[]>(() => {
       tone: 'warn',
       text:
         d.pluginSyncInfo.registrySync === 'pending'
-          ? '已向 ZTools 提交「高级 API」授权申请，批准后插件将自动安装（无需重启，下一轮同步生效）'
+          ? '插件和数据同步已暂停。请在 ZTools 设置中批准同步权限，下一轮同步生效。'
           : d.pluginSyncInfo.registrySync === 'denied'
-            ? '插件文件会同步，但自动安装需要 ZTools 支持权限申请（请升级 ZTools 或在设置中手动授权）'
-            : '当前 ZTools 版本不支持自动安装同步的插件（缺少内部 API），升级 ZTools 后恢复',
+            ? '插件和数据同步已暂停，请在 ZTools 设置中授权插件同步。'
+            : '未能获取 ZTools 的插件管理接口，请重新加载插件。',
       dismissible: true,
       onDismiss: dismissRegistrySyncStrip,
     })
@@ -467,7 +465,7 @@ function onCancelSync() {
                   type="button"
                   class="mi"
                   :disabled="!enabled || syncing"
-                  title="把云端多出的内容补到电脑：下载云端新增或有变化的文件，恢复在电脑上被删除的文件。不删除电脑上的任何文件，不覆盖电脑上修改过的内容（两侧均修改的文件将弹出询问）"
+                  :title="isPlugin ? '补装云端有记录的插件，补回缺失的文档，并下载新增或有变化的数据文件。' : '把云端多出的内容补到电脑：下载云端新增或有变化的文件，恢复在电脑上被删除的文件。不删除电脑上的任何文件，不覆盖电脑上修改过的内容（两侧均修改的文件将弹出询问）'"
                   @click="onOneWaySync(close, 'pull')"
                 >
                   <AppIcon name="download" :size="13" class="mi-ic" />
@@ -477,7 +475,7 @@ function onCancelSync() {
                   type="button"
                   class="mi"
                   :disabled="!enabled || syncing"
-                  title="以云端为准，把电脑上的文件夹完全恢复成云端的样子：云端没有的本地文件会被删除，内容与云端不一致的以云端版本覆盖（本地未同步的修改会丢失）。删除数量超过阈值时会先请求确认"
+                  :title="isPlugin ? '应用云端安装及卸载记录，覆盖文档及两个数据目录。' : '以云端为准，把电脑上的文件夹完全恢复成云端的样子：云端没有的本地文件会被删除，内容与云端不一致的以云端版本覆盖（本地未同步的修改会丢失）。删除数量超过阈值时会先请求确认'"
                   @click="onOneWaySync(close, 'pull-full')"
                 >
                   <AppIcon name="download" :size="13" class="mi-ic" />
@@ -489,7 +487,7 @@ function onCancelSync() {
                   type="button"
                   class="mi"
                   :disabled="!enabled || syncing"
-                  title="把电脑上多出的内容补到云端：上传本地新增或有变化的文件，恢复云端被删除的文件。不删除云端的任何文件，不覆盖云端修改过的内容（两侧均修改的文件将弹出询问）"
+                  :title="isPlugin ? '上传云端缺少的安装记录和文档，并上传新增或有变化的数据文件。保留云端已确认的卸载。' : '把电脑上多出的内容补到云端：上传本地新增或有变化的文件，恢复云端被删除的文件。不删除云端的任何文件，不覆盖云端修改过的内容（两侧均修改的文件将弹出询问）'"
                   @click="onOneWaySync(close, 'push')"
                 >
                   <AppIcon name="upload" :size="13" class="mi-ic" />
@@ -499,7 +497,7 @@ function onCancelSync() {
                   type="button"
                   class="mi"
                   :disabled="!enabled || syncing"
-                  title="以电脑为准，把云端文件夹完全恢复成本地的样子：本地没有的云端文件会被删除，内容与本地不一致的以本地版本覆盖（云端未同步的修改会丢失）。删除数量超过阈值时会先请求确认"
+                  :title="isPlugin ? '发布本机安装和插件数据，并将本机缺失的云端安装及文档标记为删除。' : '以电脑为准，把云端文件夹完全恢复成本地的样子：本地没有的云端文件会被删除，内容与本地不一致的以本地版本覆盖（云端未同步的修改会丢失）。删除数量超过阈值时会先请求确认'"
                   @click="onOneWaySync(close, 'push-full')"
                 >
                   <AppIcon name="upload" :size="13" class="mi-ic" />
@@ -660,7 +658,13 @@ function onCancelSync() {
         >
           <div class="flex flex-col gap-[10px]">
             <p class="m-0 text-[12px] text-ink-2 leading-[1.55]">
-              <template v-if="fullSyncOp === 'pull-full'">
+              <template v-if="isPlugin && fullSyncOp === 'pull-full'">
+                按云端记录安装或卸载插件，并应用云端文档。没有云端记录的本机插件和文档会保留。两个数据目录以云端内容为准，可能删除或覆盖本机文件。
+              </template>
+              <template v-else-if="isPlugin">
+                以本机插件和数据为准更新云端。本机缺少的云端插件和文档将标记为删除，其他设备会跟随。云端已确认的卸载仍然有效。两个数据目录可能删除或覆盖云端文件。
+              </template>
+              <template v-else-if="fullSyncOp === 'pull-full'">
                 将以云端为准，把电脑上的文件夹恢复成云端的样子：云端没有的本地文件会被删除（先移入系统回收站），内容与云端不一致的文件会被云端版本覆盖，电脑上未同步的修改会丢失。
               </template>
               <template v-else>
@@ -669,7 +673,8 @@ function onCancelSync() {
             </p>
             <div v-if="fullArmed" class="armed-note">
               <AppIcon name="warn" :size="12" class="shrink-0 text-danger" />
-              <span>再次点击「确认覆盖」。被删除的文件可从回收站找回；被覆盖一侧未同步的修改无法恢复</span>
+              <span v-if="isPlugin">再次点击「确认覆盖」。执行后可能无法恢复被删除的插件文档和云端文件</span>
+              <span v-else>再次点击「确认覆盖」。被删除的文件可从回收站找回；被覆盖一侧未同步的修改无法恢复</span>
             </div>
           </div>
           <template #footer>

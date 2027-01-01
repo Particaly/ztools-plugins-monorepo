@@ -51,30 +51,30 @@ test('ZTools 插件同步发现单元（ZP1–ZP8，强顺序链）', async () =
 
     // ZP5 describe 组装：远端路径 = 固定根 + 平台段（darwin/win32/linux 三形态抽样）
     const d1 = zp.describeZtoolsPluginsSync()
-    const expectRemote = `${zp.ZTOOLS_PLUGINS_REMOTE_BASE}/${zp.ztoolsPlatformKey(process.platform)}`
+    const expectRemote = `${zp.ZTOOLS_PLUGINS_REMOTE_BASE}/v2`
     check(
-      'ZP5 remote path is platform-isolated under fixed base',
+      'ZP5 remote path is shared under fixed base',
       d1.remotePath === expectRemote && d1.id === 'ztools-plugins' && d1.platformKey === zp.ztoolsPlatformKey(process.platform),
       `${d1.remotePath} (expect ${expectRemote})`
     )
 
-    // ZP5b 可选云端父目录：选择路径后固定跟上 ztools-plugins/<平台> 段（本机目录不变）
+    // ZP5b 可选云端父目录：选择路径后固定跟上 ztools-plugins/v2 段（本机目录不变）
     const dBase = zp.describeZtoolsPluginsSync('/backup')
     check(
-      'ZP5b custom cloud base composes <base>/ztools-plugins/<platform>',
-      dBase.remotePath === `/backup${zp.ZTOOLS_PLUGINS_REMOTE_BASE}/${zp.ztoolsPlatformKey(process.platform)}` && dBase.pluginsDir === d1.pluginsDir,
+      'ZP5b custom cloud base composes <base>/ztools-plugins/v2',
+      dBase.remotePath === `/backup${zp.ZTOOLS_PLUGINS_REMOTE_BASE}/v2` && dBase.pluginsDir === d1.pluginsDir,
       dBase.remotePath
     )
 
     // ZP5c 纯组装函数的规范化：补起始斜杠 / 去尾斜杠 / 反斜杠统一；空与根回落默认云端根
     check(
       'ZP5c composer normalizes the base and falls back to default on empty/root',
-      zp.ztoolsPluginsRemotePath('backup', 'mac') === '/backup/ztools-plugins/mac' &&
-        zp.ztoolsPluginsRemotePath('/backup/', 'mac') === '/backup/ztools-plugins/mac' &&
-        zp.ztoolsPluginsRemotePath('\\backup', 'mac') === '/backup/ztools-plugins/mac' &&
-        zp.ztoolsPluginsRemotePath('/', 'mac') === '/ztools-plugins/mac' &&
-        zp.ztoolsPluginsRemotePath('', 'mac') === '/ztools-plugins/mac' &&
-        zp.ztoolsPluginsRemotePath(null, 'mac') === '/ztools-plugins/mac',
+      zp.ztoolsPluginsRemotePath('backup') === '/backup/ztools-plugins/v2' &&
+        zp.ztoolsPluginsRemotePath('/backup/') === '/backup/ztools-plugins/v2' &&
+        zp.ztoolsPluginsRemotePath('\\backup') === '/backup/ztools-plugins/v2' &&
+        zp.ztoolsPluginsRemotePath('/') === '/ztools-plugins/v2' &&
+        zp.ztoolsPluginsRemotePath('') === '/ztools-plugins/v2' &&
+        zp.ztoolsPluginsRemotePath(null) === '/ztools-plugins/v2',
       ''
     )
 
@@ -115,8 +115,8 @@ test('ZTools 插件同步发现单元（ZP1–ZP8，强顺序链）', async () =
   const DEF = tsp.PLUGIN_SYNC_DEFAULT_EXCLUDES
   // ZP9a 默认常量与默认态：字段缺省 / null / 非数组（畸形）→ 内置默认；全局空时只含默认
   check(
-    'ZP9a default excludes are the runtime-db trio and apply when unset/malformed',
-    JSON.stringify(DEF) === JSON.stringify(['*.db', '*.db-wal', '*.db-shm']) &&
+    'ZP9a default does not exclude runtime databases',
+    DEF.length === 0 &&
       JSON.stringify(pse(undefined, [])) === JSON.stringify(DEF) &&
       JSON.stringify(pse(null, [])) === JSON.stringify(DEF) &&
       JSON.stringify(pse('garbage', [])) === JSON.stringify(DEF) &&
@@ -141,50 +141,5 @@ test('ZTools 插件同步发现单元（ZP1–ZP8，强顺序链）', async () =
   assertAtEnd({
     passLine: (passed, total) => `zp-unit: ${passed}/${total} passed`,
     fail: (failed) => '发现层单元测试失败：\n' + failed.map((r) => `  ❌ ${r.name}`).join('\n'),
-  })
-})
-
-/**
- * 未安装 asar 过滤（ztools-plugins.mts「只同步已安装列表」判定口径）独立单元
- * 测试。判定只认已安装列表指认（注册表 ∪ manifest 的并集，由引擎注入）：指认
- * 非空时不在列表里的顶层 asar 全部过滤（旧版本 / 同版本其他构建 / 未登记手放
- * 文件统同一揽，无需解析文件名与版本号）；指认为空（权限未批准 / 旧宿主）=
- * 不过滤，维持历史全量语义。用例数据取自真实插件目录的命名形态。
- */
-test('ZTools 插件未安装 asar 过滤单元（ZP10）', async () => {
-  const rels = [
-    'clipboard-1.2.8-cd089abd.asar',
-    'clipboard-1.3.1-9c0dd6b7.asar',
-    'clipboard-1.3.2-2adab20b.asar',
-    'ai-helper-1.2.0-a1c27b0e.asar',
-    'ai-helper-1.2.1-998a3e45.asar',
-    'legacy.asar',
-  ]
-  // ZP10a 指认权威：已安装列表里有什么就同步什么，其余一揽过滤（含旧版本、
-  // 同版本其他构建与命名不可解析的文件 —— 无需任何文件名假设）
-  check(
-    'ZP10a installed-list is authoritative: unlisted asars are filtered as a whole',
-    JSON.stringify([...zp.pickUninstalledAsarRels(rels, new Set(['clipboard-1.3.2-2adab20b.asar', 'ai-helper-1.2.1-998a3e45.asar']))].sort()) ===
-      JSON.stringify(['ai-helper-1.2.0-a1c27b0e.asar', 'clipboard-1.2.8-cd089abd.asar', 'clipboard-1.3.1-9c0dd6b7.asar', 'legacy.asar']),
-    JSON.stringify([...zp.pickUninstalledAsarRels(rels, new Set(['clipboard-1.3.2-2adab20b.asar', 'ai-helper-1.2.1-998a3e45.asar']))].sort())
-  )
-  // ZP10b 指认为空（注册表与 manifest 都不可得）→ 不过滤，维持历史全量语义
-  check(
-    'ZP10b empty installed-list means no filtering this round',
-    zp.pickUninstalledAsarRels(rels, new Set()).size === 0,
-    JSON.stringify([...zp.pickUninstalledAsarRels(rels, new Set())])
-  )
-  // ZP10c 指认按 basename 对齐（注册表 path 是绝对路径、manifest entity 是相对
-  // 路径，引擎统一取最后一段）；子路径 rel 不参与判定（目录插件内部 asar 与此无关）
-  check(
-    'ZP10c references match by basename; nested rels never participate',
-    zp.pickUninstalledAsarRels(['plug-dir/bin/inner-1.0.0-abcdef12.asar', 'x-1.0.0-abcdef12.asar'], new Set(['/opt/ztools/dev/elsewhere/x-1.0.0-abcdef12.asar'])).size === 0 &&
-      zp.pickUninstalledAsarRels(['a/b-1.0.0-abcdef12.asar'], new Set(['b-1.0.0-abcdef12.asar'])).size === 0,
-    ''
-  )
-
-  assertAtEnd({
-    passLine: (passed, total) => `zp-stale-unit: ${passed}/${total} passed`,
-    fail: (failed) => '未安装 asar 过滤单元测试失败：\n' + failed.map((r) => `  ❌ ${r.name}`).join('\n'),
   })
 })

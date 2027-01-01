@@ -1,4 +1,5 @@
 import type { DecisionLogEntry, SyncDir, SyncLogEntry, SyncLogOp } from '../env.d'
+import { dirDecisionConnection } from './store-dirs'
 import { decisionActionText, type DecisionHistoryRow } from './decisions'
 
 /**
@@ -36,7 +37,7 @@ export async function loadSyncRecords(dirs: SyncDir[]): Promise<SyncRecordRow[]>
         /* 单目录同步记录读取失败跳过 */
       }
       try {
-        const entries = (await services.sync.listDecisionLog(dirArg)) as DecisionLogEntry[]
+        const entries = (await services.sync.listDecisionLog(dirArg, dirDecisionConnection(d))) as DecisionLogEntry[]
         for (const e of entries || []) rows.push({ ...e, type: 'decision', dirName: d.name })
       } catch {
         /* 单目录决策历史读取失败跳过 */
@@ -103,6 +104,8 @@ export function statusText(r: SyncLogEntry): string {
       return '同步失败'
     case 'cancelled':
       return '已取消'
+    case 'permission':
+      return '未执行'
     case 'yielded':
       return '已跳过'
     default:
@@ -122,6 +125,7 @@ export function roundNote(r: SyncLogEntry): string {
     if (r.deleteHeld > 0) parts.push(`${r.deleteHeld} 项删除待确认`)
     return parts.join('、')
   }
+  if (r.status === 'permission') return '插件同步需要宿主支持并授权'
   if (r.status === 'yielded') return '另一台设备正在同步，本次未做任何改动'
   return ''
 }
@@ -129,7 +133,7 @@ export function roundNote(r: SyncLogEntry): string {
 /** 轮次结果的情绪色（行首状态点 / 文案着色用）：good 中性绿、warn 提示黄、bad 错误红、muted 灰 */
 export function statusTone(r: SyncLogEntry): 'good' | 'warn' | 'bad' | 'muted' {
   if (r.status === 'error') return 'bad'
-  if (r.status === 'partial') return 'warn'
+  if (r.status === 'partial' || r.status === 'permission') return 'warn'
   if (r.status === 'cancelled' || r.status === 'yielded') return 'muted'
   return 'good'
 }
@@ -376,7 +380,7 @@ export function demoSyncRecords(): SyncRecordRow[] {
       deleted: 0,
       conflicts: 0,
       adopted: 0,
-      // 轮末注册表对账的登记产出（registryAdopted 详尽视图展示行）
+      // 通过宿主安装的插件列表
       registryAdopted: ['剪贴板助手', '颜色拾取器'],
       deferredConflicts: 0,
       deleteHeld: 0,
